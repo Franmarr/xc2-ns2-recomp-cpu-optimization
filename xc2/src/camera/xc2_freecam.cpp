@@ -66,6 +66,7 @@ struct State {
     std::atomic<bool> toolkit_enabled{false};
     std::atomic<bool> active{false};
     std::atomic<bool> lock_game_input{true};
+    std::atomic<uint64_t> last_config_gen{0};
 
     bool override_fov = true;
     bool invert_y = false;
@@ -179,8 +180,10 @@ void arm_301(uint64_t main_base) {
     s.active.store(false, std::memory_order_release);
     s.invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
     s.initialized = true;
+    const uint64_t cgen = nxrt::config_generation();
     const bool en = nxrt::config_get_bool("xc2", "freecam", false);
     s.toolkit_enabled.store(en, std::memory_order_release);
+    s.last_config_gen.store(cgen, std::memory_order_release);
     if (en) {
         NXLOG_I(kTag, "freecam toolkit armed (press Insert or use F1 > Gameplay to activate)");
     }
@@ -188,6 +191,8 @@ void arm_301(uint64_t main_base) {
 
 void sync_config() {
     State& s = st();
+    const uint64_t cgen = nxrt::config_generation();
+    if (cgen == s.last_config_gen.load(std::memory_order_acquire)) return;
     const bool en = nxrt::config_get_bool("xc2", "freecam", false);
     const bool prev = s.toolkit_enabled.exchange(en, std::memory_order_acq_rel);
     if (!en && s.active.load(std::memory_order_acquire)) {
@@ -196,6 +201,9 @@ void sync_config() {
     }
     if (en && !prev) {
         NXLOG_I(kTag, "freecam toolkit enabled (press Insert to toggle camera)");
+    }
+    if (nxrt::config_generation() == cgen) {
+        s.last_config_gen.store(cgen, std::memory_order_release);
     }
 }
 

@@ -22,6 +22,7 @@ struct PathResult {
     bool reachable = false;       // true if A* found a walkable path (full or best-effort partial)
     bool partial = false;         // true if goal is on a disconnected island and path leads to closest reachable edge
     size_t poly_count = 0;
+    uint64_t gen = 0;             // monotonic revision bumped whenever the worker publishes a new snapshot
 };
 
 struct LvbLandmark {

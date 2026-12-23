@@ -1471,9 +1471,11 @@ void tick() {
     }
 
     // Periodically scan for newly created prompt atlas textures (e.g. QTE atlases loaded on entering battle).
-    const bool need_scan = style_changed || (s.scan_countdown == 0);
+    // Skip scanning entirely when using native Switch prompts and no textures have been patched yet.
+    const bool scan_skip_switch = (style == kStyleSwitch && !style_changed && s.tracked.empty() && !probe_dump);
+    const bool need_scan = !scan_skip_switch && (style_changed || swap_changed || (s.scan_countdown == 0));
     if (need_scan) {
-        s.scan_countdown = 30;  // ~0.5 s at 60 fps
+        const size_t tracked_before = s.tracked.size();
         std::vector<uint32_t> skip;
         skip.reserve(s.tracked.size());
         for (const auto& t : s.tracked) skip.push_back(t.id);
@@ -1522,7 +1524,11 @@ void tick() {
                 }
             }
         }
-    } else {
+        // Once the base UI atlases are tracked and no new texture appeared, back off to ~3 s (180 frames at 60 fps);
+        // style_changed / swap_changed still triggers an immediate scan (e.g. entering battle for QTE atlases).
+        const bool found_new = (s.tracked.size() > tracked_before);
+        s.scan_countdown = (found_new || s.tracked.size() < 2 || style_changed) ? 30u : 180u;
+    } else if (!scan_skip_switch && s.scan_countdown > 0) {
         --s.scan_countdown;
     }
 

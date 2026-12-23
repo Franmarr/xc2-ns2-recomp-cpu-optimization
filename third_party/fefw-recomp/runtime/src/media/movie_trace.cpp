@@ -13,8 +13,10 @@
 // then calls the SDK's own function. Message lines are capped per (queue, value) so the audio handler's burst cannot hide the
 // video queue's later messages; timer lines come from the player only (the game's own 5 ms timer is in main's data, not the heap).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -177,46 +179,67 @@ struct PokedTimer {
 };
 
 std::mutex g_poke_mu;
+std::condition_variable g_poke_cv;
 std::vector<PokedTimer> g_poked;
 std::once_flag g_poke_once;
 
 void poke_ticker() {
+    std::unique_lock<std::mutex> lk(g_poke_mu);
     for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(g_poke_mu);
-            const auto now = std::chrono::steady_clock::now();
-            for (auto it = g_poked.begin(); it != g_poked.end();) {
-                if (rd8(it->timer + 19) == 0) {
-                    if (it->idle_since == std::chrono::steady_clock::time_point{}) it->idle_since = now;
-                    else if (now - it->idle_since > std::chrono::seconds(5)) { it = g_poked.erase(it); continue; }
-                } else {
-                    it->idle_since = {};
-                    if (now >= it->next) {
-                        wr8(it->timer + 18, 1);
-                        if (it->once) { it = g_poked.erase(it); continue; }   // fired: a one-shot is done
-                        it->next = now + std::chrono::nanoseconds(it->period_ns);
-                    }
-                }
-                ++it;
-            }
+        if (g_poked.empty()) {
+            g_poke_cv.wait(lk, [] { return !g_poked.empty(); });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        auto earliest = now + std::chrono::milliseconds(50);
+        for (auto it = g_poked.begin(); it != g_poked.end();) {
+            if (rd8(it->timer + 19) == 0) {
+                if (it->idle_since == std::chrono::steady_clock::time_point{}) it->idle_since = now;
+                else if (now - it->idle_since > std::chrono::seconds(5)) { it = g_poked.erase(it); continue; }
+                earliest = std::min(earliest, now + std::chrono::milliseconds(2));
+            } else {
+                it->idle_since = {};
+                if (now >= it->next) {
+                    wr8(it->timer + 18, 1);
+                    if (it->once) { it = g_poked.erase(it); continue; }   // fired: a one-shot is done
+                    it->next = now + std::chrono::nanoseconds(it->period_ns);
+                }
+                if (it->next < earliest) earliest = it->next;
+            }
+            ++it;
+        }
+        if (!g_poked.empty()) {
+            const auto after = std::chrono::steady_clock::now();
+            if (earliest > after) g_poke_cv.wait_until(lk, earliest);
+        }
     }
 }
 
 void poke_add(uint64_t timer, int64_t period_ns, bool once = false) {
     std::call_once(g_poke_once, [] { std::thread(poke_ticker).detach(); });
-    std::lock_guard<std::mutex> lk(g_poke_mu);
-    for (auto& e : g_poked) {
-        if (e.timer == timer) { e.period_ns = period_ns; e.once = once; e.idle_since = {}; return; }
+    {
+        std::lock_guard<std::mutex> lk(g_poke_mu);
+        for (auto& e : g_poked) {
+            if (e.timer == timer) {
+                e.period_ns = period_ns;
+                e.once = once;
+                e.idle_since = {};
+                g_poke_cv.notify_one();
+                return;
+            }
+        }
+        g_poked.push_back(PokedTimer{timer, period_ns, once, std::chrono::steady_clock::now(), {}});
     }
-    g_poked.push_back(PokedTimer{timer, period_ns, once, std::chrono::steady_clock::now(), {}});
+    g_poke_cv.notify_one();
 }
 
 void poke_remove(uint64_t timer) {
     std::lock_guard<std::mutex> lk(g_poke_mu);
     for (auto it = g_poked.begin(); it != g_poked.end(); ++it) {
-        if (it->timer == timer) { g_poked.erase(it); return; }
+        if (it->timer == timer) {
+            g_poked.erase(it);
+            g_poke_cv.notify_one();
+            return;
+        }
     }
 }
 

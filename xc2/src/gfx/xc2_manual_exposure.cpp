@@ -29,6 +29,15 @@ static nxrt::GuestFn g_orig_7b02c0 = nullptr;
 static std::atomic<uint32_t> g_manual_exposure_writes{0};
 
 static void wrap_env_update_7b02c0(::Ctx* c) {
+    // Fast-path: outside manual-exposure cutscenes/minigames, f_710085f420 is not writing, so skip the 4-slot probe completely.
+    static std::atomic<uint32_t> last_consume_writes{0};
+    const uint32_t writes_before = g_manual_exposure_writes.load(std::memory_order_relaxed);
+    const uint32_t seen = last_consume_writes.load(std::memory_order_relaxed);
+    if (writes_before == seen) {
+        if (g_orig_7b02c0) g_orig_7b02c0(c);
+        return;
+    }
+
     uint64_t saved_back[4] = {};
     if (c && c->x[0] && nxrt::mem::is_mapped(c->x[0] + 16, 8)) {
         uint64_t mgr = 0;
@@ -53,13 +62,9 @@ static void wrap_env_update_7b02c0(::Ctx* c) {
     // The trace of "the game still wants manual exposure" is a call count, not a value in the ring: the lock function
     // (main+0x85f420) is called directly from the game's own code, so only a lift-time entry hook sees it (sites-main.txt),
     // and its value (+16) stays at one number for the whole minigame. See #185.
-    const uint32_t writes_before = g_manual_exposure_writes.load(std::memory_order_relaxed);
     if (g_orig_7b02c0) g_orig_7b02c0(c);
     // Restore the back flag only while the game is still writing the lock. A lock that stopped being written is one the game
     // has released; restoring it then makes the ring carry it forever and pins the exposure at the minigame's value (#185).
-    static std::atomic<uint32_t> last_consume_writes{0};
-    const uint32_t seen = last_consume_writes.load(std::memory_order_relaxed);
-    if (writes_before == seen) return;
     last_consume_writes.store(writes_before, std::memory_order_relaxed);
     static std::atomic<bool> logged_once{false};
     for (int s = 0; s < 4; ++s) {

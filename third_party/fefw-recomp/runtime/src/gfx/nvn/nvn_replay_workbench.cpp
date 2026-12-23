@@ -1374,12 +1374,26 @@ void tex_highlight_ensure_imgs(Frame& f) {
 }
 
 uint32_t g_wb_cmd_poll_tick = 0;
+std::chrono::steady_clock::time_point g_wb_cmd_last_poll{};
+uint64_t g_wb_cmd_path_gen = 0;
+std::filesystem::path g_wb_cmd_path;
 std::filesystem::file_time_type g_wb_cmd_last_mtime{};
 bool g_wb_cmd_has_mtime = false;
 
 void workbench_cmd_poll() {
-    if ((++g_wb_cmd_poll_tick % 12u) != 0u) return;
-    const auto cmd_path = tex_work_subdir("scene_scan") / "workbench_cmd.json";
+    if ((++g_wb_cmd_poll_tick & 31u) != 0u) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (g_wb_cmd_last_poll.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - g_wb_cmd_last_poll).count() < 1000) {
+        return;
+    }
+    g_wb_cmd_last_poll = now;
+    const uint64_t cgen = config_generation();
+    if (g_wb_cmd_path_gen != cgen || g_wb_cmd_path.empty()) {
+        g_wb_cmd_path_gen = cgen;
+        g_wb_cmd_path = tex_work_subdir("scene_scan") / "workbench_cmd.json";
+    }
+    const auto& cmd_path = g_wb_cmd_path;
     std::error_code ec;
     if (!std::filesystem::exists(cmd_path, ec)) return;
     const auto mt = std::filesystem::last_write_time(cmd_path, ec);

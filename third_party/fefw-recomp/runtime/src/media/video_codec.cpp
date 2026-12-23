@@ -700,6 +700,7 @@ void media_drain_signals(::Ctx* c) {
     // Take the debt instead of sampling it and zeroing it at the end: a worker that fills a buffer during the scan bumps
     // the count again, and the old store(0) threw that wake-up away - the fence then reads REACHED while the client waits
     // on it (the ~35 s stall).
+    if (g_signals_owed.load(std::memory_order_relaxed) <= 0) return;
     if (g_signals_owed.exchange(0, std::memory_order_acq_rel) <= 0) return;
     std::vector<std::shared_ptr<Decoder>> decs;
     {

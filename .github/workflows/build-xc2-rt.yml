@@ -1,0 +1,153 @@
+name: Build xc2_rt.dll (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_stamp:
+        description: 'XC2_BUILD_STAMP matching your installed xc2_boot.exe (check work/logs/play-*.log)'
+        required: true
+        default: 'v0.5.0-16-g79f1da6-dirty'
+        type: string
+      thinlto:
+        description: 'Enable Clang ThinLTO (-flto=thin) for extra runtime CPU performance'
+        required: false
+        default: true
+        type: boolean
+      run_tests:
+        description: 'Build and run pure-CPU nxrt_tests before packaging the DLL'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-xc2-rt:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          submodules: recursive
+
+      - name: Activate MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg ports
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-x64-windows-static-vpx-vorbis-v1
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/build/runtime-gfx/_deps
+          key: fetchcontent-runtime-gfx-v1
+
+      - name: Cache ASTC/BC7 third-party sources
+        uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/tools/textures/third_party
+          key: textures-third-party-v1
+
+      - name: Install vcpkg ports (libvpx + libvorbis)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static libvorbis:x64-windows-static --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch ASTC -> BC7 transcoder sources
+        shell: pwsh
+        run: |
+          pwsh -File third_party/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download FFmpeg shared build (hardware movie decoder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffZip = Join-Path $env:TEMP 'ffmpeg-master-latest-win64-gpl-shared.zip'
+          curl.exe -fsSL -o $ffZip 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ffStage = Join-Path $PWD 'build\ffmpeg'
+          if (Test-Path $ffStage) { Remove-Item -Recurse -Force $ffStage }
+          Expand-Archive -Path $ffZip -DestinationPath $ffStage -Force
+          $ffRoot = Get-ChildItem -Directory $ffStage | Where-Object { Test-Path (Join-Path $_.FullName 'include\libavcodec\avcodec.h') } | Select-Object -First 1
+          if (-not $ffRoot) { throw 'FFmpeg archive did not contain include/libavcodec/avcodec.h' }
+          Write-Host "FFmpeg ready: $($ffRoot.FullName)"
+          "NXRT_FFMPEG_DIR=$($ffRoot.FullName -replace '\\','/')" >> $env:GITHUB_ENV
+
+      - name: Build and run nxrt_tests (optional)
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        run: |
+          $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
+          cmake -S third_party/fefw-recomp/runtime -B build/ci-tests -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DNXRT_BUILD_TESTS=ON -DNXRT_ASTC2BC7=OFF "-DFETCHCONTENT_BASE_DIR=$deps" `
+            "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/ci-tests --target nxrt_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build/ci-tests/nxrt_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure and build xc2_rt.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
+          $wantLto = ('${{ inputs.thinlto }}' -eq 'true')
+          $hasLld = [bool](Get-Command lld-link -ErrorAction SilentlyContinue) -and [bool](Get-Command llvm-lib -ErrorAction SilentlyContinue)
+          $useLto = $wantLto -and $hasLld
+          if ($wantLto -and -not $hasLld) {
+            Write-Warning 'lld-link or llvm-lib not found on PATH; building without ThinLTO.'
+          }
+          $cfg = @(
+            '-S', 'xc2/release',
+            '-B', 'build/xc2-rt',
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_COMPILER=clang-cl',
+            '-DCMAKE_CXX_COMPILER=clang-cl',
+            '-DNXRT_ASTC2BC7=ON',
+            "-DXC2_BUILD_STAMP=${{ inputs.build_stamp }}",
+            "-DXC2_RUNTIME_THINLTO=$(if ($useLto) { 'ON' } else { 'OFF' })",
+            "-DFETCHCONTENT_BASE_DIR=$deps",
+            '-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static',
+            '-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static',
+            "-DNXRT_FFMPEG_DIR=$env:NXRT_FFMPEG_DIR"
+          )
+          if ($useLto) {
+            $cfg += '-DCMAKE_LINKER=lld-link'
+            $cfg += '-DCMAKE_AR=llvm-lib'
+          }
+          & cmake @cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/xc2-rt --target xc2_rt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage xc2_rt.dll artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $PWD 'build\artifact'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($f in @('xc2_rt.dll', 'xc2_rt.lib', 'xc2_rt.map')) {
+            Copy-Item -LiteralPath (Join-Path 'build\xc2-rt' $f) -Destination $out -Force
+          }
+          $ffBin = Join-Path ($env:NXRT_FFMPEG_DIR -replace '/','\') 'bin'
+          foreach ($pat in @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swresample-*.dll', 'swscale-*.dll')) {
+            Get-ChildItem -Path $ffBin -Filter $pat -File | Copy-Item -Destination $out -Force
+          }
+          Get-ChildItem $out | Select-Object Name, Length
+
+      - name: Upload xc2_rt.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xc2_rt-optimized-win64
+          path: build/artifact
+          retention-days: 14

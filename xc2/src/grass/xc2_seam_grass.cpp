@@ -494,9 +494,13 @@ static void grass_fix_zero_wrap(uint64_t entry) {
     }
 }
 
+static inline bool grass_overflow_guard_needed() {
+    return grass_any_enabled() || g_mpf_pool_live.load(std::memory_order_relaxed) == 1;
+}
+
 static void grass_builder_enter(::Ctx* c, uint32_t stride, bool is_mpf_auto) {
     g_tl_grass_vb = {};
-    if (!c) return;
+    if (!c || !grass_overflow_guard_needed()) return;
     const uint64_t entry = c->x[1];
     const uint64_t vb = is_mpf_auto ? c->x[3] : c->x[2];
     uint32_t sp = 0, ss = 0;
@@ -520,7 +524,7 @@ static void grass_builder_enter(::Ctx* c, uint32_t stride, bool is_mpf_auto) {
 }
 
 static void grass_patch_cursor_reg(::Ctx* c, int reg_idx, const char* tag) {
-    if (!c) return;
+    if (!c || !grass_overflow_guard_needed()) return;
     g_tl_grass_vb.ran = true;
     const uint32_t total = g_tl_grass_vb.true_total;
     if (total <= 0xFFFFu) return;
@@ -982,7 +986,7 @@ void arm_301(uint64_t main_base) {
 
     // #184 part 3: Grass VB uint16_t total_instances overflow guard (helpers defined above wrap_teardown_821b40).
     nxrt::hook_add_entry(main_base + 0x7fe2a0ull, [](::Ctx* c, uint64_t, void*) -> int {
-        if (!c || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 1460ull, 44)) return 0;
+        if (!c || !grass_overflow_guard_needed() || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 1460ull, 44)) return 0;
         int32_t n_types = 0;
         uint64_t grass_mgr = 0;
         std::memcpy(&n_types, reinterpret_cast<const void*>(c->x[0] + 1460ull), 4);
@@ -998,7 +1002,7 @@ void arm_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_entry(main_base + 0x7fe620ull, [](::Ctx* c, uint64_t, void*) -> int {
-        if (!c || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 32ull, 8)) return 0;
+        if (!c || !grass_overflow_guard_needed() || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 32ull, 8)) return 0;
         const int32_t idx = static_cast<int32_t>(static_cast<uint32_t>(c->x[1]));
         if (idx < 0 || idx > 2048) return 0;
         uint64_t entries = 0;

@@ -1460,9 +1460,7 @@ nxrt::GaugeCounter g_pool_sets{"nvn.pool_sets"};
 
 template <class Pool>
 uint64_t version_of(Pool* p) {
-    if (!p) return 0;
-    std::shared_lock<std::shared_mutex> lk(p->lock);
-    return p->version;
+    return p ? p->version_atomic.load(std::memory_order_acquire) : 0;
 }
 
 // Texture id `id` as an element of the 2D or cube array: a view of that shape when the texture (or its view) has it and it is in its
@@ -1817,7 +1815,7 @@ VkDescriptorSet pool_set(TexturePool* tp, SamplerPool* sp, Frame& f) {
             if (logged++ < 10) NXLOG_W(kTag, "pool arrays: all %zu sets of a pool pair are in flight; waiting for submission %llu", pp->copies.size(),
                                        static_cast<unsigned long long>(pp->copies[oldest].used));
             submit_recorded();
-            while (!device().device_lost() && poll_completed() < pp->copies[oldest].used) std::this_thread::yield();
+            if (!device().device_lost()) wait_serial(pp->copies[oldest].used, 5000000000ull);
             if (device().device_lost())
                 return pp->cur >= 0 ? pp->copies[static_cast<size_t>(pp->cur)].set : pp->copies[oldest].set;
             pick = static_cast<int>(oldest);

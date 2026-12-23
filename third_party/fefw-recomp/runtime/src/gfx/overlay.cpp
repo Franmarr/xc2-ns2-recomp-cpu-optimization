@@ -2028,15 +2028,18 @@ void Overlay::Impl::update_title_note() {
         if (title_base.empty()) return;   // no window yet: try again next frame
     }
     const int pending = shader_backlog();
-    std::string want = title_base;
-    if (pending > 0) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "%s - Preparing Shaders (%d left)", title_base.c_str(), pending);
-        want = buf;
+    if (pending <= 0) {
+        if (title_shown == title_base) return;
+        nxrt::platform::set_window_title(title_base.c_str());
+        title_shown = title_base;
+        return;
     }
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "%s - Preparing Shaders (%d left)", title_base.c_str(), pending);
+    std::string want(buf);
     if (want == title_shown) return;
     nxrt::platform::set_window_title(want.c_str());
-    title_shown = want;
+    title_shown = std::move(want);
 }
 
 void Overlay::draw(const FrameInfo& f) {
@@ -2274,6 +2277,13 @@ void Overlay::draw(const FrameInfo& f) {
         dl->AddPolyline(poly, 7, IM_COL32(0, 0, 0, 255), ImDrawFlags_Closed, 1.5f * k);
     }
     ImGui::Render();
+    const ImDrawData* dd = ImGui::GetDrawData();
+    const bool has_imgui = dd && dd->TotalVtxCount > 0;
+    const bool has_ribbon = s.nav_ribbon_ok && s.ribbon_sink.active && s.ribbon_sink.verts.size() >= 4;
+    if (!has_imgui && !has_ribbon) {
+        ImGui::SetCurrentContext(prev);
+        return;
+    }
 
     // one dynamic-rendering pass that draws the 3D nav ribbon (with scene depth occlusion) and ImGui draw data into view
     auto render_into = [&](VkImageView view, VkFormat target_fmt, VkAttachmentLoadOp load) {

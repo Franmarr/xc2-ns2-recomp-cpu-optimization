@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <mutex>
 #include <string>
@@ -35,6 +36,23 @@ std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
 HANDLE g_slot_mutex = nullptr;
+
+// Lock-free mirror of the fields sched_current_core() reads on every svcGetCurrentProcessorNumber.
+constexpr size_t kMaxFastHostMasks = sizeof(SchedInfo::host_masks) / sizeof(SchedInfo::host_masks[0]);
+std::atomic<bool> g_fast_ready{false};
+std::atomic<bool> g_fast_active{false};
+std::atomic<bool> g_fast_soft{false};
+std::atomic<int> g_fast_cores{0};
+std::atomic<uint64_t> g_fast_host_masks[kMaxFastHostMasks]{};
+
+void publish_fast_locked() {
+    g_fast_active.store(g_info.active, std::memory_order_relaxed);
+    g_fast_soft.store(g_info.soft, std::memory_order_relaxed);
+    const int nc = std::clamp(g_info.cores, 0, static_cast<int>(kMaxFastHostMasks));
+    g_fast_cores.store(nc, std::memory_order_relaxed);
+    for (int i = 0; i < nc; ++i) g_fast_host_masks[i].store(g_info.host_masks[i], std::memory_order_relaxed);
+    g_fast_ready.store(true, std::memory_order_release);
+}
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
@@ -184,6 +202,9 @@ void log_model() {
 void init_locked() {
     if (g_done) return;
     g_done = true;
+    struct PublishOnExit {
+        ~PublishOnExit() { publish_fast_locked(); }
+    } pub_guard;
     g_info = SchedInfo{};
     g_info.cores = app_core_count();            // 3 / 6, or [sched] app_cores
     const int nc = g_info.cores;
@@ -290,6 +311,10 @@ void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
     g_info = SchedInfo{};
+    g_fast_ready.store(false, std::memory_order_release);
+    g_fast_active.store(false, std::memory_order_relaxed);
+    g_fast_soft.store(false, std::memory_order_relaxed);
+    g_fast_cores.store(0, std::memory_order_relaxed);
     if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; }     // so the next sched_info() can take the same slot again
 }
 
@@ -343,19 +368,23 @@ void yield_host() {
 }
 
 int sched_current_core() {
-    SchedInfo si = sched_info();
+    if (!g_fast_ready.load(std::memory_order_acquire)) (void)sched_info();
+    const bool active = g_fast_active.load(std::memory_order_relaxed);
+    const bool soft = g_fast_soft.load(std::memory_order_relaxed);
     KThread* t = current_thread();
-    if (si.active && si.soft) {                     // soft: the thread's ideal core (a core of its mask), whatever processor it is on
+    if (active && soft) {                           // soft: the thread's ideal core (a core of its mask), whatever processor it is on
         if (!t) return 0;
         if (t->ideal_core >= 0 && (t->core_mask >> t->ideal_core & 1)) return t->ideal_core;
         return t->core_mask ? lowest_bit(t->core_mask) : 0;
     }
-    if (si.active) {
+    if (active) {
         PROCESSOR_NUMBER pn{};
         GetCurrentProcessorNumberEx(&pn);
-        if (pn.Group == 0)
-            for (int i = 0; i < si.cores; i++)
-                if (si.host_masks[i] >> pn.Number & 1) return i;
+        if (pn.Group == 0) {
+            const int nc = g_fast_cores.load(std::memory_order_relaxed);
+            for (int i = 0; i < nc; i++)
+                if (g_fast_host_masks[i].load(std::memory_order_relaxed) >> pn.Number & 1) return i;
+        }
     }
     return t ? (t->ideal_core >= 0 ? t->ideal_core : 0) : 0;
 }

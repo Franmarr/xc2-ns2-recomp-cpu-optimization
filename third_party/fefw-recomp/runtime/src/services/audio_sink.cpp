@@ -157,7 +157,7 @@ public:
 private:
     void run() {
         using Clock = std::chrono::steady_clock;
-        constexpr auto kSample = std::chrono::milliseconds(10);
+        constexpr auto kSample = std::chrono::milliseconds(50);
         SinkStats last{};
         auto window_start = Clock::now();
         uint64_t sum = 0, samples = 0;

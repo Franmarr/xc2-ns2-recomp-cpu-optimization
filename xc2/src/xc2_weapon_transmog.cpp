@@ -46,7 +46,7 @@ constexpr uint64_t kDataBdatSingleton = 0x0f2d290ull;
 std::atomic<uint64_t> g_main_base{0};
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_initialized{false};
-std::atomic<uint32_t> g_poll_countdown{0};
+std::atomic<uint64_t> g_last_config_gen{0};
 std::array<std::atomic<uint32_t>, kBladeSlotCount> g_atomic_slots{};
 
 // Standalone in-field 3D weapon refresh state (owned by GameApplet::update).
@@ -892,6 +892,12 @@ void arm_301(uint64_t main_base) {
 }
 
 void sync_config() {
+    const uint64_t cgen = nxrt::config_generation();
+    if (g_initialized.load(std::memory_order_acquire) &&
+        cgen == g_last_config_gen.load(std::memory_order_acquire)) {
+        return;
+    }
+
     const bool en = nxrt::config_get_bool("xc2", "weapon_transmog", false);
     const bool was_en = g_enabled.exchange(en, std::memory_order_relaxed);
     const bool init = g_initialized.load(std::memory_order_acquire);
@@ -900,17 +906,12 @@ void sync_config() {
         request_reload_all();
     }
 
-    // Fast-path: zero allocations or mutex locks per frame while disabled after initial sync.
-    if (!en && init) return;
-
-    // When enabled, throttle polling of the slot string while unchanged.
-    if (init && was_en == en) {
-        const uint32_t rem = g_poll_countdown.load(std::memory_order_relaxed);
-        if (rem > 0) {
-            g_poll_countdown.store(rem - 1u, std::memory_order_relaxed);
-            return;
+    // Fast-path: zero allocations or mutex locks while disabled after initial sync.
+    if (!en && init) {
+        if (nxrt::config_generation() == cgen) {
+            g_last_config_gen.store(cgen, std::memory_order_release);
         }
-        g_poll_countdown.store(30u, std::memory_order_relaxed);
+        return;
     }
 
     const std::string ini_slots = nxrt::config_get_str("xc2", "weapon_transmog_slots", "");
@@ -924,6 +925,9 @@ void sync_config() {
         if (was_loaded && en) request_reload_all();
     }
     g_initialized.store(true, std::memory_order_release);
+    if (nxrt::config_generation() == cgen) {
+        g_last_config_gen.store(cgen, std::memory_order_release);
+    }
 }
 
 bool enabled() {

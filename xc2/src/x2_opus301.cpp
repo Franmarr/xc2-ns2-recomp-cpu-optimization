@@ -36,7 +36,7 @@ struct Req {
     Req* next = nullptr;
     size_t n = 0;
     int samples = 0;
-    uint8_t data[kMaxPacket > kMaxPcm ? kMaxPacket : kMaxPcm] = {};
+    uint8_t data[kMaxPacket > kMaxPcm ? kMaxPacket : kMaxPcm];
 };
 struct Mgr;
 struct Dec {
@@ -51,6 +51,7 @@ struct Mgr {
     uint64_t event = 0;
     int io_total = 0, io_used = 0, cap = 1;
     std::vector<Dec*> dec;
+    Req* free_list = nullptr;   // pooled Req nodes (avoids 11.5 KiB new/zero-fill/delete per Opus packet)
 };
 std::mutex g_map_mu;
 std::unordered_map<uint64_t, Dec*> g_dec;   // the game's decoder object -> host state
@@ -61,6 +62,40 @@ uint64_t sym(const char* name) {
     const uint64_t a = nxrt::nxmodule_find_export(name);
     if (!a) NXLOG_E(kTag, "the sdk does not export %s", name);
     return a;
+}
+
+uint64_t sym_cached(std::atomic<uint64_t>& slot, const char* name) {
+    uint64_t a = slot.load(std::memory_order_acquire);
+    if (a) return a;
+    a = sym(name);
+    if (a) slot.store(a, std::memory_order_release);
+    return a;
+}
+
+std::atomic<uint64_t> g_sym_wsize{0}, g_sym_init{0}, g_sym_fini{0}, g_sym_reset{0};
+std::atomic<uint64_t> g_sym_rate{0}, g_sym_ch{0}, g_sym_dec{0}, g_sym_sig{0};
+
+// Allocate / recycle a Req node (caller holds m->mu).
+Req* req_alloc_locked(Mgr* m) {
+    if (m && m->free_list) {
+        Req* r = m->free_list;
+        m->free_list = r->next;
+        r->next = nullptr;
+        r->n = 0;
+        r->samples = 0;
+        return r;
+    }
+    return new Req();
+}
+
+void req_free_locked(Mgr* m, Req* r) {
+    if (!r) return;
+    if (m) {
+        r->next = m->free_list;
+        m->free_list = r;
+    } else {
+        delete r;
+    }
 }
 
 // Calls a guest function with the first n registers set to args and returns its x0; the caller's registers are put back.
@@ -88,8 +123,8 @@ Mgr* mgr_of(uint64_t gm) {
 
 void dec_clear(Dec* d) {   // under the manager's lock: every request dropped, its I/O buffers back to the pool
     if (d->m) d->m->io_used -= d->nwait + d->ndone;
-    for (Req* r = d->wait; r;) { Req* n = r->next; delete r; r = n; }
-    for (Req* r = d->done; r;) { Req* n = r->next; delete r; r = n; }
+    for (Req* r = d->wait; r;) { Req* n = r->next; req_free_locked(d->m, r); r = n; }
+    for (Req* r = d->done; r;) { Req* n = r->next; req_free_locked(d->m, r); r = n; }
     d->wait = d->wait_tail = d->done = d->done_tail = nullptr;
     d->nwait = d->ndone = 0;
 }
@@ -128,6 +163,8 @@ void hle_mgr_fini(Ctx* c) {
     {
         std::lock_guard lk(m->mu);
         for (Dec* d : m->dec) if (d) d->m = nullptr;
+        for (Req* r = m->free_list; r;) { Req* n = r->next; delete r; r = n; }
+        m->free_list = nullptr;
     }
     delete m;
     c->x[0] = 0;
@@ -149,11 +186,11 @@ void hle_dec_init_mgr(Ctx* c) {   // (decoder, rate, ch, frame_ns, manager)
     d->m = m;
     d->ch = ch;
     d->soft = reinterpret_cast<uint64_t>(std::calloc(1, kSoftState));
-    const uint64_t wsize_fn = sym("_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii");
+    const uint64_t wsize_fn = sym_cached(g_sym_wsize, "_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii");
     uint64_t a[2] = {static_cast<uint64_t>(rate), static_cast<uint64_t>(ch)};
     const size_t ws = static_cast<size_t>(call(c, wsize_fn, 2, a));
     d->work = reinterpret_cast<uint64_t>(std::calloc(1, ws ? ws : 1));
-    const uint64_t init_fn = sym("_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm");
+    const uint64_t init_fn = sym_cached(g_sym_init, "_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm");
     uint64_t b[5] = {d->soft, static_cast<uint64_t>(rate), static_cast<uint64_t>(ch), d->work, ws};
     const uint64_t r = call(c, init_fn, 5, b);
     if (r) {
@@ -180,7 +217,7 @@ void hle_dec_fini(Ctx* c) {   // (decoder)
         if (it != g_dec.end()) { d = it->second; g_dec.erase(it); }
     }
     if (!d) { c->x[0] = 0; return; }
-    const uint64_t fini_fn = sym("_ZN2nn5codec19FinalizeOpusDecoderEPNS0_15OpusDecoderTypeE");
+    const uint64_t fini_fn = sym_cached(g_sym_fini, "_ZN2nn5codec19FinalizeOpusDecoderEPNS0_15OpusDecoderTypeE");
     Mgr* m = d->m;
     if (m) {
         std::lock_guard lk(m->mu);
@@ -200,7 +237,7 @@ void hle_dec_fini(Ctx* c) {   // (decoder)
 void hle_dec_reset(Ctx* c) {
     Dec* d = dec_of(c->x[0]);
     if (!d) { c->x[0] = 0; return; }
-    const uint64_t reset_fn = sym("_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE");
+    const uint64_t reset_fn = sym_cached(g_sym_reset, "_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE");
     Mgr* m = d->m;
     if (m) m->mu.lock();
     dec_clear(d);
@@ -213,7 +250,7 @@ void hle_dec_reset(Ctx* c) {
 void hle_dec_rate(Ctx* c) {
     Dec* d = dec_of(c->x[0]);
     if (!d) { c->x[0] = 0; return; }
-    const uint64_t fn = sym("_ZN2nn5codec24GetOpusDecoderSampleRateEPKNS0_15OpusDecoderTypeE");
+    const uint64_t fn = sym_cached(g_sym_rate, "_ZN2nn5codec24GetOpusDecoderSampleRateEPKNS0_15OpusDecoderTypeE");
     uint64_t a[1] = {d->soft};
     c->x[0] = call(c, fn, 1, a);
 }
@@ -221,7 +258,7 @@ void hle_dec_rate(Ctx* c) {
 void hle_dec_ch(Ctx* c) {
     Dec* d = dec_of(c->x[0]);
     if (!d) { c->x[0] = 0; return; }
-    const uint64_t fn = sym("_ZN2nn5codec26GetOpusDecoderChannelCountEPKNS0_15OpusDecoderTypeE");
+    const uint64_t fn = sym_cached(g_sym_ch, "_ZN2nn5codec26GetOpusDecoderChannelCountEPKNS0_15OpusDecoderTypeE");
     uint64_t a[1] = {d->soft};
     c->x[0] = call(c, fn, 1, a);
 }
@@ -232,12 +269,12 @@ void hle_enqueue(Ctx* c) {   // (decoder, size_t* consumed, void* in, size_t in_
     if (!d || !d->m) { c->x[0] = 0x3a6f; return; }
     Mgr* m = d->m;
     if (in_size < 8 || in_size > kMaxPacket || !nxrt::mem::is_mapped(in, in_size)) { c->x[0] = 0x3a6f; return; }
-    Req* r = new Req();
-    r->n = static_cast<size_t>(in_size);
-    std::memcpy(r->data, reinterpret_cast<const void*>(static_cast<uintptr_t>(in)), r->n);
     {
         std::lock_guard lk(m->mu);
-        if (m->io_used >= m->io_total) { delete r; c->x[0] = 0x3a6f; return; }
+        if (m->io_used >= m->io_total) { c->x[0] = 0x3a6f; return; }
+        Req* r = req_alloc_locked(m);
+        r->n = static_cast<size_t>(in_size);
+        std::memcpy(r->data, reinterpret_cast<const void*>(static_cast<uintptr_t>(in)), r->n);
         ++m->io_used;
         ++d->nwait;
         if (d->wait_tail) d->wait_tail->next = r; else d->wait = r;
@@ -250,7 +287,7 @@ void hle_enqueue(Ctx* c) {   // (decoder, size_t* consumed, void* in, size_t in_
 void hle_execute(Ctx* c) {   // (manager): decode every waiting packet on the caller's thread, then signal the event
     Mgr* m = mgr_of(c->x[0]);
     if (!m) { c->x[0] = 0x3a6f; return; }
-    const uint64_t dec_fn = sym("_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm");
+    const uint64_t dec_fn = sym_cached(g_sym_dec, "_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm");
     bool any = false;
     {
         std::lock_guard lk(m->mu);
@@ -284,7 +321,7 @@ void hle_execute(Ctx* c) {   // (manager): decode every waiting packet on the ca
         }
     }
     if (any && m->event) {
-        const uint64_t sig = sym("_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE");
+        const uint64_t sig = sym_cached(g_sym_sig, "_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE");
         uint64_t a[1] = {m->event};
         call(c, sig, 1, a);
     }
@@ -310,7 +347,10 @@ void hle_dequeue(Ctx* c) {   // (decoder, int* samples, int16_t* out, size_t out
     }
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(out)), r->data, r->n);
     if (samples_p && nxrt::mem::is_mapped(samples_p, 4)) *reinterpret_cast<int32_t*>(samples_p) = r->samples;
-    delete r;
+    {
+        std::lock_guard lk(m->mu);
+        req_free_locked(m, r);
+    }
     c->x[0] = 0;
 }
 

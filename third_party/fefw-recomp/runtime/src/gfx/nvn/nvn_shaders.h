@@ -276,6 +276,13 @@ struct ShaderInfo {
     // (program layouts, descriptor set layouts); the modules and pipelines made from the old words are dropped instead.
     int64_t spv_mtime = 0;
     uint64_t gen = 0;
+    // Render-thread per-shader memoization (avoids per-draw mutex + std::map / std::set string lookups in nvn_replay).
+    mutable uint64_t tonemap_cached_gen = ~0ull;
+    mutable int8_t tonemap_cached = -1;       // -1 unknown, 0 false, 1 true (hdr_is_tonemap)
+    mutable int8_t xc2_tonemap_cached = -1;   // -1 unknown, 0 false, 1 true (hdr_is_xc2_tonemap)
+    mutable int8_t early_ft_cached = -1;      // -1 unknown, 0 false, 1 true (early_fragment_tests_patched)
+    mutable uint8_t told_hw_fb = 0;           // one-time log gate for hardware feedback loop
+    mutable uint8_t told_copy_fb = 0;         // one-time log gate for fallback feedback copy
 };
 
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the

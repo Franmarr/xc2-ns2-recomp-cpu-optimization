@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -358,12 +359,34 @@ void after_flush(uint64_t serial) {
 
 void flush_batch() {
     if (g->batch.empty()) return;
-    std::vector<VkCommandBufferSubmitInfo> cbi;
-    cbi.reserve(g->batch.size() * 2);
-    for (size_t i = 0; i < g->batch.size(); i++) {
-        if (g->batch[i]->pro_final) { cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}); cbi.back().commandBuffer = g->batch[i]->pro_final; }
-        cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-        cbi.back().commandBuffer = g->batch[i]->cb;
+    VkCommandBufferSubmitInfo cbi_stack[32];
+    std::vector<VkCommandBufferSubmitInfo> cbi_heap;
+    VkCommandBufferSubmitInfo* cbi_ptr = cbi_stack;
+    uint32_t cbi_n = 0;
+    const size_t max_cbs = g->batch.size() * 2;
+    if (max_cbs > 32) {
+        cbi_heap.reserve(max_cbs);
+        for (size_t i = 0; i < g->batch.size(); i++) {
+            if (g->batch[i]->pro_final) {
+                VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+                info.commandBuffer = g->batch[i]->pro_final;
+                cbi_heap.push_back(info);
+            }
+            VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            info.commandBuffer = g->batch[i]->cb;
+            cbi_heap.push_back(info);
+        }
+        cbi_ptr = cbi_heap.data();
+        cbi_n = static_cast<uint32_t>(cbi_heap.size());
+    } else {
+        for (size_t i = 0; i < g->batch.size(); i++) {
+            if (g->batch[i]->pro_final) {
+                cbi_stack[cbi_n] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+                cbi_stack[cbi_n++].commandBuffer = g->batch[i]->pro_final;
+            }
+            cbi_stack[cbi_n] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cbi_stack[cbi_n++].commandBuffer = g->batch[i]->cb;
+        }
     }
     const uint64_t serial = g->batch.back()->serial;
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -379,8 +402,8 @@ void flush_batch() {
         need_wait_p = true;
     }
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
-    si.pCommandBufferInfos = cbi.data();
+    si.commandBufferInfoCount = cbi_n;
+    si.pCommandBufferInfos = cbi_ptr;
     si.waitSemaphoreInfoCount = need_wait_p ? 1u : 0u;
     si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
     si.signalSemaphoreInfoCount = 1;
@@ -680,7 +703,7 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 }
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
-bool on_render_thread() { return g && std::this_thread::get_id() == g->tid; }
+bool on_render_thread() { return g && t_render_thread; }
 gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }

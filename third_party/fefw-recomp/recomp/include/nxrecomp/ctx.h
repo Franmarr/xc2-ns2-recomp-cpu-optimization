@@ -28,6 +28,36 @@
 #include <string.h>
 #include <math.h>
 
+#ifndef NX_HOT
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_HOT static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define NX_HOT static __forceinline
+#else
+#define NX_HOT static inline
+#endif
+#endif
+
+#ifndef NX_SLOW
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_SLOW static __attribute__((noinline, cold, unused))
+#elif defined(_MSC_VER)
+#define NX_SLOW static __declspec(noinline)
+#else
+#define NX_SLOW static
+#endif
+#endif
+
+#ifndef NX_LIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_LIKELY(x) __builtin_expect(!!(x), 1)
+#define NX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define NX_LIKELY(x) (x)
+#define NX_UNLIKELY(x) (x)
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -155,18 +185,18 @@ typedef struct NxModule {
 /* ======================================================================================================== */
 
 #define NX_DEF_MEM(bits) \
-    static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); return v; } \
-    static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)(uintptr_t)a, &v, sizeof v); }
+    NX_HOT uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); return v; } \
+    NX_HOT void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)(uintptr_t)a, &v, sizeof v); }
 NX_DEF_MEM(8) NX_DEF_MEM(16) NX_DEF_MEM(32) NX_DEF_MEM(64)
 
 /* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on
  * success. Known gap: an ABA change between LDXR and STXR is not noticed (docs/GAPS.md). */
 #define NX_DEF_STX(bits) \
     static inline uint32_t stx##bits(Ctx *c, uint64_t a, uint##bits##_t v) { \
-        if (c->ex_addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
+        if (NX_UNLIKELY(c->ex_addr != a)) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
         c->ex_addr = ~0ull; \
         { uint##bits##_t exp_ = (uint##bits##_t)c->ex_val; \
-          if (__atomic_compare_exchange_n((uint##bits##_t *)(uintptr_t)a, &exp_, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { c->ex_fail = 0; return 0; } \
+          if (NX_LIKELY(__atomic_compare_exchange_n((uint##bits##_t *)(uintptr_t)a, &exp_, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))) { c->ex_fail = 0; return 0; } \
           stx_diag(c, a, c->ex_val, exp_, v, bits); } \
         return 1; \
     }
@@ -181,21 +211,21 @@ static inline void ldxp128(Ctx *c, uint64_t a, uint64_t *lo, uint64_t *hi) {
 }
 static inline uint32_t stxp32(Ctx *c, uint64_t a, uint32_t lo, uint32_t hi) { return stx64(c, a, (uint64_t)lo | ((uint64_t)hi << 32)); }
 static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
-    if (c->ex_addr != a) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
+    if (NX_UNLIKELY(c->ex_addr != a)) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
     unsigned __int128 e = ((unsigned __int128)c->ex_val_hi << 64) | c->ex_val, n = ((unsigned __int128)hi << 64) | lo;
     return __atomic_compare_exchange_n((unsigned __int128 *)(uintptr_t)a, &e, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
 }
 
-static inline V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)(uintptr_t)a, (size_t)n); return v; }
-static inline void wrv(uint64_t a, const V128 *v, int n) { memcpy((void *)(uintptr_t)a, v, (size_t)n); }
-static inline void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
+NX_HOT V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)(uintptr_t)a, (size_t)n); return v; }
+NX_HOT void wrv(uint64_t a, const V128 *v, int n) { memcpy((void *)(uintptr_t)a, v, (size_t)n); }
+NX_HOT void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
 
 /* ======================================================================================================== */
 /* flags and integer helpers                                                                                  */
 /* ======================================================================================================== */
 
-static inline uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {
+NX_HOT uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {
     uint64_t r = a + b + cin;
     c->N = (uint32_t)(r >> 63);
     c->Z = r == 0;
@@ -203,7 +233,7 @@ static inline uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {
     c->V = (uint32_t)(((a ^ r) & (b ^ r)) >> 63);
     return r;
 }
-static inline uint32_t adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t cin) {
+NX_HOT uint32_t adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t cin) {
     uint64_t wide = (uint64_t)a + b + cin;
     uint32_t r = (uint32_t)wide;
     c->N = r >> 31;
@@ -212,12 +242,12 @@ static inline uint32_t adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t cin) {
     c->V = ((a ^ r) & (b ^ r)) >> 31;
     return r;
 }
-static inline uint64_t logic64(Ctx *c, uint64_t r) { c->N = (uint32_t)(r >> 63); c->Z = r == 0; c->C = 0; c->V = 0; return r; }
-static inline uint32_t logic32(Ctx *c, uint32_t r) { c->N = r >> 31; c->Z = r == 0; c->C = 0; c->V = 0; return r; }
-static inline void set_nzcv(Ctx *c, int f) { c->N = (f >> 3) & 1; c->Z = (f >> 2) & 1; c->C = (f >> 1) & 1; c->V = f & 1; }
-static inline uint64_t get_nzcv(const Ctx *c) { return ((uint64_t)c->N << 31) | ((uint64_t)c->Z << 30) | ((uint64_t)c->C << 29) | ((uint64_t)c->V << 28); }
+NX_HOT uint64_t logic64(Ctx *c, uint64_t r) { c->N = (uint32_t)(r >> 63); c->Z = r == 0; c->C = 0; c->V = 0; return r; }
+NX_HOT uint32_t logic32(Ctx *c, uint32_t r) { c->N = r >> 31; c->Z = r == 0; c->C = 0; c->V = 0; return r; }
+NX_HOT void set_nzcv(Ctx *c, int f) { c->N = (f >> 3) & 1; c->Z = (f >> 2) & 1; c->C = (f >> 1) & 1; c->V = f & 1; }
+NX_HOT uint64_t get_nzcv(const Ctx *c) { return ((uint64_t)c->N << 31) | ((uint64_t)c->Z << 30) | ((uint64_t)c->C << 29) | ((uint64_t)c->V << 28); }
 
-static inline int cond(const Ctx *c, int cc) {
+NX_HOT int cond(const Ctx *c, int cc) {
     int r;
     switch (cc >> 1) {
     case 0: r = c->Z; break;
@@ -232,44 +262,54 @@ static inline int cond(const Ctx *c, int cc) {
     return (cc & 1) ? !r : r;
 }
 
-static inline void fcmp(Ctx *c, double a, double b) {
-    if (a != a || b != b) set_nzcv(c, 3);
+NX_HOT void fcmp(Ctx *c, double a, double b) {
+    if (NX_UNLIKELY(a != a || b != b)) set_nzcv(c, 3);
     else if (a == b) set_nzcv(c, 6);
     else if (a < b) set_nzcv(c, 8);
     else set_nzcv(c, 2);
 }
 
-static inline uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
-static inline uint64_t ror64(uint64_t v, unsigned n) { n &= 63; return n ? (v >> n) | (v << (64 - n)) : v; }
-static inline uint32_t bswap32(uint32_t v) { return __builtin_bswap32(v); }
-static inline uint64_t bswap64(uint64_t v) { return __builtin_bswap64(v); }
-static inline uint64_t rev32_64(uint64_t v) { return ((uint64_t)bswap32((uint32_t)(v >> 32)) << 32) | bswap32((uint32_t)v); }
-static inline uint32_t rev16_32(uint32_t v) { return ((v & 0xff00ff00u) >> 8) | ((v & 0x00ff00ffu) << 8); }
-static inline uint64_t rev16_64(uint64_t v) { return ((v & 0xff00ff00ff00ff00ull) >> 8) | ((v & 0x00ff00ff00ff00ffull) << 8); }
-static inline uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32; }
-static inline uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64; }
-static inline uint32_t cls32(uint32_t v) { return clz32(((v >> 1) ^ v) & 0x7fffffffu) - 1; }
-static inline uint64_t cls64(uint64_t v) { return clz64(((v >> 1) ^ v) & 0x7fffffffffffffffull) - 1; }
-static inline uint32_t rbit32(uint32_t v) { uint32_t r = 0; for (int i = 0; i < 32; i++) r |= ((v >> i) & 1u) << (31 - i); return r; }
-static inline uint64_t rbit64(uint64_t v) { uint64_t r = 0; for (int i = 0; i < 64; i++) r |= ((v >> i) & 1ull) << (63 - i); return r; }
-static inline uint64_t umulh(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
-static inline uint64_t smulh(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
-static inline uint32_t sdiv32(uint32_t a, uint32_t b) {
-    if (b == 0) return 0;
-    if (a == 0x80000000u && b == 0xffffffffu) return a;
+NX_HOT uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
+NX_HOT uint64_t ror64(uint64_t v, unsigned n) { n &= 63; return n ? (v >> n) | (v << (64 - n)) : v; }
+NX_HOT uint32_t bswap32(uint32_t v) { return __builtin_bswap32(v); }
+NX_HOT uint64_t bswap64(uint64_t v) { return __builtin_bswap64(v); }
+NX_HOT uint64_t rev32_64(uint64_t v) { return ((uint64_t)bswap32((uint32_t)(v >> 32)) << 32) | bswap32((uint32_t)v); }
+NX_HOT uint32_t rev16_32(uint32_t v) { return ((v & 0xff00ff00u) >> 8) | ((v & 0x00ff00ffu) << 8); }
+NX_HOT uint64_t rev16_64(uint64_t v) { return ((v & 0xff00ff00ff00ff00ull) >> 8) | ((v & 0x00ff00ff00ff00ffull) << 8); }
+NX_HOT uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32; }
+NX_HOT uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64; }
+NX_HOT uint32_t cls32(uint32_t v) { return clz32(((v >> 1) ^ v) & 0x7fffffffu) - 1; }
+NX_HOT uint64_t cls64(uint64_t v) { return clz64(((v >> 1) ^ v) & 0x7fffffffffffffffull) - 1; }
+NX_HOT uint32_t rbit32(uint32_t v) {
+    v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+    v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+    v = ((v >> 4) & 0x0f0f0f0fu) | ((v & 0x0f0f0f0fu) << 4);
+    return bswap32(v);
+}
+NX_HOT uint64_t rbit64(uint64_t v) {
+    v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
+    v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
+    v = ((v >> 4) & 0x0f0f0f0f0f0f0f0full) | ((v & 0x0f0f0f0f0f0f0f0full) << 4);
+    return bswap64(v);
+}
+NX_HOT uint64_t umulh(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
+NX_HOT uint64_t smulh(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
+NX_HOT uint32_t sdiv32(uint32_t a, uint32_t b) {
+    if (NX_UNLIKELY(b == 0)) return 0;
+    if (NX_UNLIKELY(a == 0x80000000u && b == 0xffffffffu)) return a;
     return (uint32_t)((int32_t)a / (int32_t)b);
 }
-static inline uint64_t sdiv64(uint64_t a, uint64_t b) {
-    if (b == 0) return 0;
-    if (a == 0x8000000000000000ull && b == ~0ull) return a;
+NX_HOT uint64_t sdiv64(uint64_t a, uint64_t b) {
+    if (NX_UNLIKELY(b == 0)) return 0;
+    if (NX_UNLIKELY(a == 0x8000000000000000ull && b == ~0ull)) return a;
     return (uint64_t)((int64_t)a / (int64_t)b);
 }
 
 /* float -> integer with AArch64 saturation semantics */
-static inline uint32_t f2s32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return 0x7fffffffu; if (v <= -2147483648.0) return 0x80000000u; return (uint32_t)(int32_t)v; }
-static inline uint32_t f2u32(double v) { if (v != v || v <= 0) return 0; if (v >= 4294967295.0) return 0xffffffffu; return (uint32_t)v; }
-static inline uint64_t f2s64(double v) { if (v != v) return 0; if (v >= 9223372036854775807.0) return 0x7fffffffffffffffull; if (v <= -9223372036854775808.0) return 0x8000000000000000ull; return (uint64_t)(int64_t)v; }
-static inline uint64_t f2u64(double v) { if (v != v || v <= 0) return 0; if (v >= 18446744073709551615.0) return ~0ull; return (uint64_t)v; }
+NX_HOT uint32_t f2s32(double v) { if (NX_UNLIKELY(v != v)) return 0; if (NX_UNLIKELY(v >= 2147483647.0)) return 0x7fffffffu; if (NX_UNLIKELY(v <= -2147483648.0)) return 0x80000000u; return (uint32_t)(int32_t)v; }
+NX_HOT uint32_t f2u32(double v) { if (NX_UNLIKELY(v != v || v <= 0)) return 0; if (NX_UNLIKELY(v >= 4294967295.0)) return 0xffffffffu; return (uint32_t)v; }
+NX_HOT uint64_t f2s64(double v) { if (NX_UNLIKELY(v != v)) return 0; if (NX_UNLIKELY(v >= 9223372036854775807.0)) return 0x7fffffffffffffffull; if (NX_UNLIKELY(v <= -9223372036854775808.0)) return 0x8000000000000000ull; return (uint64_t)(int64_t)v; }
+NX_HOT uint64_t f2u64(double v) { if (NX_UNLIKELY(v != v || v <= 0)) return 0; if (NX_UNLIKELY(v >= 18446744073709551615.0)) return ~0ull; return (uint64_t)v; }
 
 #ifdef __cplusplus
 }

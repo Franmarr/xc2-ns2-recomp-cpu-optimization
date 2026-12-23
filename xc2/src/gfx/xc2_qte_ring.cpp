@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gfx/xc2_qte_ring.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -44,10 +45,18 @@ void arm_301(uint64_t main_base) {
     struct State {
         uint64_t main_base = 0;
         std::mutex mu;
+        std::atomic<bool> any_active{false};
         RingTrack tracks[8];
         std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
         double now_sec() const {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - epoch).count();
+        }
+        void recompute_active_locked() {
+            bool any = false;
+            for (const RingTrack& tr : tracks) {
+                if (tr.active) { any = true; break; }
+            }
+            any_active.store(any, std::memory_order_release);
         }
     };
     auto* st = new State();
@@ -88,6 +97,7 @@ void arm_301(uint64_t main_base) {
                 slot->t_anchor = t;
                 slot->last_rendered_r = prev_r;
                 slot->active = true;
+                s->any_active.store(true, std::memory_order_release);
             } else {
                 const float expected_r = slot->r_anchor + slot->vel * static_cast<float>(t - slot->t_anchor);
                 const float err = prev_r - expected_r;
@@ -103,6 +113,7 @@ void arm_301(uint64_t main_base) {
             slot->t_anchor = t;
             slot->last_rendered_r = new_r;
             slot->active = false;
+            s->recompute_active_locked();
         }
         slot->t_logic = t;
         return 0;
@@ -159,6 +170,7 @@ void arm_301(uint64_t main_base) {
     // 3) UI polygon VB submit (main+0x920630): write smoothly interpolated vertices on every render frame.
     nxrt::hook_add_entry(main_base + 0x920630, [](::Ctx* c, uint64_t, void* user) -> int {
         auto* s = static_cast<State*>(user);
+        if (!s->any_active.load(std::memory_order_acquire)) return 0;
         const uint64_t gpu_mesh = c->x[0];
         if (!gpu_mesh) return 0;
 
@@ -174,7 +186,7 @@ void arm_301(uint64_t main_base) {
         const double t = s->now_sec();
         uint32_t vcnt = 0;
         float r0 = 0.0f, r1 = 0.0f, hw = 0.0f;
-        uint8_t local_verts[32768];
+        static thread_local uint8_t local_verts[32768];
         bool should_write = false;
 
         {
@@ -187,6 +199,7 @@ void arm_301(uint64_t main_base) {
 
             if (t - slot->t_logic > 0.060) {
                 slot->active = false;
+                s->recompute_active_locked();
                 return 0;
             }
 

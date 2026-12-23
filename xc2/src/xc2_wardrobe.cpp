@@ -321,7 +321,7 @@ std::atomic<bool> g_blade_hook_seen{false};
 
 // Owned by the GameApplet tick.
 uint64_t g_dirty = 0;  // bit i: character i (0..13 stock, 14..45 dynamic) may need its model reloaded
-int g_config_countdown = 0;
+std::atomic<uint64_t> g_last_config_gen{0};
 nxrt::GuestFn g_orig_game_applet_update = nullptr;
 
 static_assert(kTotalCharacterSlots <= 64, "g_dirty is a 64-bit mask");
@@ -524,8 +524,15 @@ int guard_identity_reload(::Ctx* c, uint64_t, void*) {   // midhook 0x28eb8: bef
 // When [xc2] wardrobe is toggled off, every overridden party member is marked dirty so the next field tick
 // reloads them back to the game's default look (and g_logged_pick is cleared so re-enabling logs cleanly).
 void sync_config(bool mark_dirty) {
+    const uint64_t cgen = nxrt::config_generation();
     const bool was_on = g_enabled.load(std::memory_order_relaxed);
     const bool on = nxrt::config_get_bool("xc2", "wardrobe", false);
+    if (!on && !was_on && mark_dirty) {
+        if (nxrt::config_generation() == cgen) {
+            g_last_config_gen.store(cgen, std::memory_order_release);
+        }
+        return;
+    }
     const bool mods_ready = g_mods_ready.load(std::memory_order_acquire);
     if (!on && was_on) {
         g_enabled.store(false, std::memory_order_release);
@@ -557,6 +564,9 @@ void sync_config(bool mark_dirty) {
                 (!on && g_dirty) ? " (restoring default outfits)" : "");
     }
     g_enabled.store(on, std::memory_order_release);
+    if (nxrt::config_generation() == cgen) {
+        g_last_config_gen.store(cgen, std::memory_order_release);
+    }
 }
 
 // Reloads the party's models once the field can take a party change; others pick their outfit when they next appear.
@@ -634,8 +644,8 @@ void wrap_game_applet_update(::Ctx* c) {
         // bdat tables all exist. ensure_mod_slots is cheap after latching; publish runs safely on the game thread.
         ensure_mod_slots(c);
         if (g_f1_publish_pending) publish_mod_options();
-        if (--g_config_countdown <= 0) {
-            g_config_countdown = 10;
+        const uint64_t cgen = nxrt::config_generation();
+        if (cgen != g_last_config_gen.load(std::memory_order_acquire)) {
             sync_config(true);
         }
         apply_dirty(c);

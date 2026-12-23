@@ -51,6 +51,7 @@ struct Region {
     std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished its VirtualProtect (release_page)
     uint64_t armed_lo = UINT64_MAX;   // conservative word range [armed_lo, armed_hi] containing all armed bits (protected by ExclusiveLock)
     uint64_t armed_hi = 0;
+    std::atomic<bool> has_written{false};  // fast-skip flag for take_written() on clean regions
     bool vamm = false;
 };
 
@@ -176,6 +177,7 @@ bool release_page(Region* r, uint64_t page) {
     const uint64_t old = r->prot[w].fetch_and(~b, std::memory_order_acq_rel);
     r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
     r->written[w].fetch_or(b, std::memory_order_acq_rel);
+    r->has_written.store(true, std::memory_order_release);
     const uint64_t addr = r->base + page * kPage;
     if (r->vamm) {   // write-watched pages are never read-only: nothing to undo
         if (armed) rel.fetch_sub(1, std::memory_order_seq_cst);
@@ -414,6 +416,7 @@ void poll_write_watch(Region* r) {
         r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
         r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
         r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+        r->has_written.store(true, std::memory_order_release);
         ++local_hits;
     };
     if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
@@ -843,6 +846,7 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
                 r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
                 r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
                 r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+                r->has_written.store(true, std::memory_order_release);
             }
         } else {
             for (ULONG_PTR i = 0; i < count; ++i) {
@@ -861,11 +865,14 @@ void release_written(Region* r, uint64_t pg) {
     r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
     r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
     r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+    r->has_written.store(true, std::memory_order_release);
 }
 
 void take_written(Region* r, std::vector<uint64_t>& out) {
     if (!r) return;
     if (r->vamm && !g_capture_owns_vamm.load(std::memory_order_relaxed)) poll_write_watch(r);
+    if (!r->has_written.load(std::memory_order_acquire)) return;
+    r->has_written.store(false, std::memory_order_seq_cst);
     for (uint64_t w = 0; w < r->nwords; ++w) {
         if (!r->written[w].load(std::memory_order_relaxed)) continue;
         uint64_t v = r->written[w].exchange(0, std::memory_order_acq_rel);
@@ -965,6 +972,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
             if (test(r->prot.get(), q)) release_page(r, q);
         set_bits(r->valid.get(), first, count, false);
         set_bits(r->written.get(), first, count, true);
+        r->has_written.store(true, std::memory_order_release);
     });
 }
 

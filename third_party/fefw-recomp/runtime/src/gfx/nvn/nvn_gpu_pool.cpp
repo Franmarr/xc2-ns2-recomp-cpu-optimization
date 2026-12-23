@@ -1056,7 +1056,8 @@ void sweep_stale_pages(uint32_t now) {
             bit_put(mp->used, p, false);
         }
     }
-    if (released || std::getenv("NXRT_MIRROR_SWEEP_DIAG")) {
+    static const bool sweep_diag = std::getenv("NXRT_MIRROR_SWEEP_DIAG") != nullptr;
+    if (released || sweep_diag) {
         NXLOG_I(kTag, "pool sweep: mirrors %zu, scanned %llu, older %llu, valid %llu, used %llu, released %llu (age %u presents)",
                 g_mirrors.size(), static_cast<unsigned long long>(scanned), static_cast<unsigned long long>(old),
                 static_cast<unsigned long long>(valid), static_cast<unsigned long long>(used),
@@ -1772,11 +1773,23 @@ void mirror_capture_begin(Frame& f) {
         const bool any_chunk = mirror_has_any_chunk(m);
         if (vamm) {
             mem::ww::capture_poll(m.ww, pages);
-        } else {   // heap pools: a written page faulted and lost its arm; armed again here before its bytes are read
+        } else {   // heap pools: a written page faulted and lost its arm; coalesce contiguous runs before arming (fewer VirtualProtect/TLB shootdowns)
             mem::ww::take_written(m.ww, pages);
+            if (!any_chunk || pages.empty()) continue;
+            std::sort(pages.begin(), pages.end());
             size_t n = 0;
-            for (uint64_t p : pages)
-                if (any_chunk && arm_timed(m.ww, p, 1)) pages[n++] = p;
+            for (size_t i = 0; i < pages.size();) {
+                size_t j = i + 1;
+                while (j < pages.size() && pages[j] == pages[j - 1] + 1) ++j;
+                const uint64_t run = static_cast<uint64_t>(j - i);
+                if (arm_timed(m.ww, pages[i], run)) {
+                    for (size_t k = i; k < j; ++k) pages[n++] = pages[k];
+                } else if (run > 1) {
+                    for (size_t k = i; k < j; ++k)
+                        if (arm_timed(m.ww, pages[k], 1)) pages[n++] = pages[k];
+                }
+                i = j;
+            }
             pages.resize(n);
         }
         if (pages.empty() || !any_chunk) continue;

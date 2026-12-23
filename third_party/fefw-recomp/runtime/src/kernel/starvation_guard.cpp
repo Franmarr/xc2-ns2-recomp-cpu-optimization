@@ -157,6 +157,28 @@ void log_starvation(const KThread& t, const std::string& where, int ready_ms, co
             static_cast<unsigned long long>(boost_no), busy.empty() ? "none" : busy.c_str(), other.empty() ? "none" : other.c_str());
 }
 
+CpuSnap build_cpu_snap(const uint8_t* data, uint32_t pid, const ThreadRec* mine, ULONG nthreads) {
+    CpuSnap snap;
+    for (size_t off = 0;;) {
+        const ProcRec* p = reinterpret_cast<const ProcRec*>(data + off);
+        // UniqueProcessId sits at offset 0x50 of SYSTEM_PROCESS_INFORMATION on x64; UserTime 0x28, KernelTime 0x30, ImageName 0x38 (buffer at 0x40)
+        const uint8_t* rec = data + off;
+        const uint64_t ppid = *reinterpret_cast<const uint64_t*>(rec + 0x50);
+        if (ppid != pid) {
+            snap.procs[ppid] = *reinterpret_cast<const uint64_t*>(rec + 0x28) + *reinterpret_cast<const uint64_t*>(rec + 0x30);
+            const USHORT len = *reinterpret_cast<const USHORT*>(rec + 0x38);
+            const wchar_t* nm = *reinterpret_cast<const wchar_t* const*>(rec + 0x40);
+            if (nm && len) snap.names[ppid].assign(nm, len / sizeof(wchar_t));
+        }
+        if (!p->next_entry_offset) break;
+        off += p->next_entry_offset;
+    }
+    for (ULONG i = 0; i < nthreads; i++)
+        snap.mine[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread))] =
+            static_cast<uint64_t>(mine[i].kernel_time.QuadPart) + static_cast<uint64_t>(mine[i].user_time.QuadPart);
+    return snap;
+}
+
 void loop(Guard* g, int poll_ms, int need_polls) {
     log_set_thread_name("starve-guard");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);        // it must run when everything else is starved
@@ -164,9 +186,18 @@ void loop(Guard* g, int poll_ms, int need_polls) {
     if (!nt_query) return;
     std::vector<uint8_t> buf(1 << 20);
     std::unordered_map<uint32_t, Seen> seen;       // by host thread id
+    std::vector<std::pair<uint32_t, const ThreadRec*>> by_tid;
+    by_tid.reserve(128);
+    struct BoostLog {
+        std::shared_ptr<KThread> t;
+        std::string where;
+        int ready_ms = 0;
+        uint64_t boost_no = 0;
+    };
+    std::vector<BoostLog> to_log;
     const uint32_t pid = GetCurrentProcessId();
     const int boost_polls = std::max(1, (kBoostMs + poll_ms - 1) / poll_ms);
-    std::deque<CpuSnap> hist;                      // the last need_polls snapshots, oldest first
+    std::deque<CpuSnap> hist;                      // populated only while at least one guest thread is observed ready
     ULONGLONG last_line = 0;
     uint64_t quiet = 0;                            // boosts not logged since the last line (at most one line per second)
     for (;;) {
@@ -182,37 +213,32 @@ void loop(Guard* g, int poll_ms, int need_polls) {
         }
         const ThreadRec* mine = nullptr;
         ULONG nthreads = 0;
-        CpuSnap snap;
         for (size_t off = 0;;) {
             const ProcRec* p = reinterpret_cast<const ProcRec*>(buf.data() + off);
-            // UniqueProcessId sits at offset 0x50 of SYSTEM_PROCESS_INFORMATION on x64; UserTime 0x28, KernelTime 0x30, ImageName 0x38 (buffer at 0x40)
             const uint8_t* rec = buf.data() + off;
             const uint64_t ppid = *reinterpret_cast<const uint64_t*>(rec + 0x50);
             if (ppid == pid) {
                 mine = reinterpret_cast<const ThreadRec*>(rec + sizeof(ProcRec));
                 nthreads = p->number_of_threads;
-            } else {
-                snap.procs[ppid] = *reinterpret_cast<const uint64_t*>(rec + 0x28) + *reinterpret_cast<const uint64_t*>(rec + 0x30);
-                const USHORT len = *reinterpret_cast<const USHORT*>(rec + 0x38);
-                const wchar_t* nm = *reinterpret_cast<const wchar_t* const*>(rec + 0x40);
-                if (nm && len) snap.names[ppid].assign(nm, len / sizeof(wchar_t));
+                break;
             }
             if (!p->next_entry_offset) break;
             off += p->next_entry_offset;
         }
         if (!mine) continue;
+        by_tid.clear();
         for (ULONG i = 0; i < nthreads; i++)
-            snap.mine[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread))] =
-                static_cast<uint64_t>(mine[i].kernel_time.QuadPart) + static_cast<uint64_t>(mine[i].user_time.QuadPart);
-        hist.push_back(std::move(snap));
-        while (hist.size() > static_cast<size_t>(need_polls)) hist.pop_front();
-        std::unordered_map<uint32_t, const ThreadRec*> by_tid;
-        for (ULONG i = 0; i < nthreads; i++) by_tid[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread))] = &mine[i];
+            by_tid.emplace_back(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread)), &mine[i]);
+        std::sort(by_tid.begin(), by_tid.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        to_log.clear();
+        bool any_ready = false;
         for (const std::shared_ptr<KThread>& t : threads()) {
             if (!t->started || t->exited || !t->host_handle || !t->host_tid) continue;
-            auto it = by_tid.find(t->host_tid);
-            Seen& s = seen[t->host_tid];
-            if (it == by_tid.end()) {
+            const uint32_t htid = t->host_tid;
+            auto it = std::lower_bound(by_tid.begin(), by_tid.end(), htid,
+                                       [](const auto& e, uint32_t key) { return e.first < key; });
+            Seen& s = seen[htid];
+            if (it == by_tid.end() || it->first != htid) {
                 s = Seen{};
                 continue;
             }
@@ -230,6 +256,7 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     s.ready_polls = 0;
                 }
             } else if (s.ready_polls >= need_polls) {
+                any_ready = true;
                 const std::string where = placement(*t);
                 const SchedInfo si = sched_info();
                 if (si.active && si.pool) {                     // strict: any idle processor of the pool; soft: already the pool
@@ -246,11 +273,22 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     last_line = now;
                     if (quiet) NXLOG_W("sched", "(%llu more starvation boosts since the last line)", static_cast<unsigned long long>(quiet));
                     quiet = 0;
-                    log_starvation(*t, where, (s.ready_polls - 1) * poll_ms, hist.front(), hist.back(), n);
+                    to_log.push_back(BoostLog{t, where, (s.ready_polls - 1) * poll_ms, n});
                 } else {
                     ++quiet;
                 }
+            } else if (s.ready_polls > 0) {
+                any_ready = true;
             }
+        }
+        // Only walk all 300+ system processes and allocate diagnostic CpuSnaps while at least one guest thread is actually ready.
+        if (any_ready) {
+            hist.push_back(build_cpu_snap(buf.data(), pid, mine, nthreads));
+            while (hist.size() > static_cast<size_t>(need_polls)) hist.pop_front();
+            for (const BoostLog& bl : to_log)
+                log_starvation(*bl.t, bl.where, bl.ready_ms, hist.front(), hist.back(), bl.boost_no);
+        } else if (!hist.empty()) {
+            hist.clear();
         }
     }
 }

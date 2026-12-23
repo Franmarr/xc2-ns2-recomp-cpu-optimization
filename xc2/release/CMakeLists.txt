@@ -39,11 +39,14 @@ set(NXRT_GAMES "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_RECOMP_INCLUDE "${FEFW}/recomp/include" CACHE PATH "")
 
-# BLD-01: enable CMPXCHG16B (-mcx16) across nxrt, nxrt_gfx, nxrt_game_xc2ns2_core, and xc2_rt.
-# Lifted code already requires +cx16 (build-release.ps1 / NxRecomp.cmake), so this adds no CPU requirement
-# and enables native 16-byte lock-free atomics across the runtime (earliest visible: metrist38/fefw-recomp@039751d).
+# BLD-01: enable CMPXCHG16B (-mcx16) and the compat baseline (-msse4.2 -mpopcnt) across nxrt, nxrt_gfx,
+# nxrt_game_xc2ns2_core, and xc2_rt. Lifted code already requires +cx16+sse4_2+popcnt (build-release.ps1),
+# so this adds no CPU requirement and enables native 16-byte lock-free atomics, SSE4.2, and hardware POPCNT.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-msse4.2>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-mpopcnt>)
 endif()
 
 # libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). The detection lives in the runtime's own
@@ -118,9 +121,9 @@ target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD
 target_link_libraries(xc2_rt PRIVATE
     nxrt_game_xc2ns2_core nxrt_gfx nxrt
     kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8 psapi)
-# No /DEBUG: a release DLL should not carry a PDB path. /HIGHENTROPYVA:NO keeps the guest ranges at 0x71_0000_0000
-# free, which is what the runtime needs to map the game's address space.
-target_link_options(xc2_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb" "/MAP:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.map")
+# /HIGHENTROPYVA:NO keeps the guest ranges at 0x71_0000_0000 free, which is what the runtime needs to map the
+# game's address space. /OPT:REF /OPT:ICF must be explicit because /DEBUG disables them by default on lld-link.
+target_link_options(xc2_rt PRIVATE /HIGHENTROPYVA:NO /DEBUG /OPT:REF /OPT:ICF "/PDB:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.pdb" "/MAP:${CMAKE_CURRENT_BINARY_DIR}/xc2_rt.map")
 # A local diagnostic build (not shipped): keep a PDB so a freeze dump's xc2_rt.dll+0x... frames can be named with llvm-pdbutil.
 # A freeze report alone says which host function a stuck thread is in, which is otherwise guesswork.
 option(NXRT_DLL_SYMBOLS "Link xc2_rt.dll with a PDB for the crash dump's offsets" OFF)

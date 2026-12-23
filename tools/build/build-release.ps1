@@ -289,7 +289,7 @@ $stubStamp = '-DXC2_BUILD_STAMP=' + [char]34 + $stamp + [char]34
 # -Wl,/MAP: all answer "unsupported linker arg"), and the development link that does emit one is the monolithic one this
 # build exists to replace. The runtime's own frames live in xc2_rt.dll, whose CMake link writes xc2_rt.map beside it; naming
 # those frames needs runtime/src/diag/symbols.cpp to load that map, not a flag here.
-$o = & $Zig c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -DXC2_MODULES_7 $stubStamp "@$rsp" `
+$o = & $Zig c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -Wl,--strip-debug -DXC2_MODULES_7 $stubStamp "@$rsp" `
         (Join-Path $root 'src\xc2_stub.cpp') "-I$inc" "-I$(Join-Path $root 'src')" `
         (Join-Path $DllBuildDir 'xc2_rt.lib') -o $exe 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {

@@ -3,6 +3,7 @@
 
 #include "nxrt/log.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@ struct Seen {
 };
 
 std::mutex g_mu;
+std::atomic<uint64_t> g_config_gen{1};
 // canonical id ("section" 0x1F "key", lower-case) -> value. config_set values live here too (source "ini").
 std::unordered_map<std::string, std::string> g_ini;
 // every key read so far, keyed by canonical id, ordered for a stable dump.
@@ -201,6 +203,7 @@ void replace_ini(const std::string& text) {
     auto parsed = parse_ini(text);  // parse outside the lock
     std::lock_guard<std::mutex> g(g_mu);
     g_ini = std::move(parsed);
+    g_config_gen.fetch_add(1, std::memory_order_release);
 }
 
 std::string fmt_double(double v) {
@@ -299,12 +302,16 @@ bool config_write_keys(const char* section, const std::vector<std::pair<std::str
 void config_clear() {
     std::lock_guard<std::mutex> g(g_mu);
     g_ini.clear();
+    g_config_gen.fetch_add(1, std::memory_order_release);
 }
 
 void config_set(const char* section, const char* key, const char* value) {
     std::lock_guard<std::mutex> g(g_mu);
     g_ini[canon_id(S(section), S(key))] = S(value);
+    g_config_gen.fetch_add(1, std::memory_order_release);
 }
+
+uint64_t config_generation() { return g_config_gen.load(std::memory_order_acquire); }
 
 std::string config_get_str(const char* section, const char* key, const char* def) {
     std::string sec = S(section), k = S(key);

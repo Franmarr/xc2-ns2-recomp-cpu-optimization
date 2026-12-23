@@ -353,9 +353,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
 
     const uint64_t mb = r.main_base.load(std::memory_order_relaxed);
     const GameStateSnapshot gs = read_game_state(mb);
-    r.poller.poll(mb, t, gs.in_combat, [&](const VoiceTriggerEvent& ev) {
-        r.director.push_event(ev);
-    });
+    // Voice triggers last 1-4 s; polling Wwise active sounds at ~20 Hz (every 3 frames) cuts guest memory walks 3x with no perceptible lag.
+    static uint32_t s_poll_div = 0;
+    if ((s_poll_div++ % 3u) == 0u) {
+        r.poller.poll(mb, t, gs.in_combat, [&](const VoiceTriggerEvent& ev) {
+            r.director.push_event(ev);
+        });
+    }
     r.director.update(dt, gs);
     r.renderer.render(c, r.director.render_state());
     if (r.log_open.load(std::memory_order_relaxed)) {

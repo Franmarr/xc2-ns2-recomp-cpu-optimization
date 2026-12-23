@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <unordered_set>
 
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -146,71 +145,79 @@ void VoiceMemoryPoller::poll(uint64_t main_base, uint64_t now_ms, bool in_combat
         return;
     }
 
-    std::unordered_set<uint64_t> visited;
-    uint32_t count = 0;
     constexpr uint32_t kMaxWalk = 256;
+    uint64_t visited[kMaxWalk];
+    uint32_t n_visited = 0;
+    uint32_t count = 0;
 
-    while (node >= 0x10000ull && count < kMaxWalk) {
-        if (!visited.insert(node).second) break;  // Cycle guard for lock-free snapshot
+    while (node >= 0x10000ull && count < kMaxWalk && n_visited < kMaxWalk) {
+        bool dup = false;
+        for (uint32_t i = 0; i < n_visited; ++i) {
+            if (visited[i] == node) { dup = true; break; }
+        }
+        if (dup) break;  // Cycle guard for lock-free snapshot
+        visited[n_visited++] = node;
 
+        // Read the entire 0x90-byte Wwise node once instead of 5-6 separate is_mapped() probes.
+        uint8_t raw[off301::kNodeCategory + 4];
+        if (!safe_read_bytes(node, raw, sizeof(raw))) {
+            break;
+        }
         uint64_t next = 0;
         uint32_t playing_id = 0;
         uint32_t name_len = 0;
         uint32_t category = 0;
-        if (!safe_read(node + off301::kNodeNext, next) ||
-            !safe_read(node + off301::kNodePlayingId, playing_id) ||
-            !safe_read(node + off301::kNodeEventNameLen, name_len) ||
-            !safe_read(node + off301::kNodeCategory, category)) {
-            break;
-        }
+        std::memcpy(&next, raw + off301::kNodeNext, sizeof(next));
+        std::memcpy(&playing_id, raw + off301::kNodePlayingId, sizeof(playing_id));
+        std::memcpy(&name_len, raw + off301::kNodeEventNameLen, sizeof(name_len));
+        std::memcpy(&category, raw + off301::kNodeCategory, sizeof(category));
 
         if (playing_id != 0 && name_len > 0 && name_len < 64 && category <= 32) {
             char name_buf[64] = {};
-            if (safe_read_bytes(node + off301::kNodeEventName, name_buf, name_len)) {
-                name_buf[name_len] = '\0';
-                if (is_printable_ascii(name_buf, name_len)) {
-                    ++count;
-                    auto it = active_.find(playing_id);
-                    if (it != active_.end()) {
-                        it->second.last_seen_frame = frame_seq_;
-                    } else {
-                        uint64_t game_obj_id = 0;
-                        if (debug_capture_) {
-                            safe_read(node + off301::kNodeGameObjId, game_obj_id);
-                        }
-                        const bool is_v = is_voice_event_name(name_buf, category);
-                        ActiveTrack tr;
-                        tr.event_name = name_buf;
-                        tr.game_obj_id = game_obj_id;
-                        tr.category = category;
-                        tr.start_ms = now_ms;
-                        tr.in_combat = in_combat;
-                        tr.is_voice = is_v;
-                        tr.last_seen_frame = frame_seq_;
-                        active_.emplace(playing_id, std::move(tr));
+            std::memcpy(name_buf, raw + off301::kNodeEventName, name_len);
+            name_buf[name_len] = '\0';
+            if (is_printable_ascii(name_buf, name_len)) {
+                ++count;
+                auto it = active_.find(playing_id);
+                if (it != active_.end()) {
+                    it->second.last_seen_frame = frame_seq_;
+                } else {
+                    uint64_t game_obj_id = 0;
+                    if (debug_capture_) {
+                        std::memcpy(&game_obj_id, raw + off301::kNodeGameObjId, sizeof(game_obj_id));
+                    }
+                    const bool is_v = is_voice_event_name(name_buf, category);
+                    ActiveTrack tr;
+                    tr.event_name = name_buf;
+                    tr.game_obj_id = game_obj_id;
+                    tr.category = category;
+                    tr.start_ms = now_ms;
+                    tr.in_combat = in_combat;
+                    tr.is_voice = is_v;
+                    tr.last_seen_frame = frame_seq_;
+                    active_.emplace(playing_id, std::move(tr));
 
-                        if (is_v) {
-                            ++total_voices_seen_;
-                            if (debug_capture_) {
-                                NXLOG_I(kTag, "[VoiceLive] event='%s' playing_id=%u game_obj=0x%llx cat=%u combat=%d",
-                                        name_buf, playing_id, static_cast<unsigned long long>(game_obj_id),
-                                        category, in_combat ? 1 : 0);
-                            }
-                            if (emit) {
-                                VoiceTriggerEvent ev{};
-                                std::snprintf(ev.event_name, sizeof(ev.event_name), "%s", name_buf);
-                                ev.cue_id = playing_id;
-                                ev.speaker_id = infer_speaker_from_event(name_buf);
-                                ev.duration_sec = 0.f;
-                                ev.timestamp_ms = now_ms;
-                                emit(ev);
-                            }
-                        } else if (debug_capture_) {
-                            ++debug_log_budget_;
-                            NXLOG_I(kTag, "[SoundLive] event='%s' playing_id=%u game_obj=0x%llx cat=%u combat=%d",
+                    if (is_v) {
+                        ++total_voices_seen_;
+                        if (debug_capture_) {
+                            NXLOG_I(kTag, "[VoiceLive] event='%s' playing_id=%u game_obj=0x%llx cat=%u combat=%d",
                                     name_buf, playing_id, static_cast<unsigned long long>(game_obj_id),
                                     category, in_combat ? 1 : 0);
                         }
+                        if (emit) {
+                            VoiceTriggerEvent ev{};
+                            std::snprintf(ev.event_name, sizeof(ev.event_name), "%s", name_buf);
+                            ev.cue_id = playing_id;
+                            ev.speaker_id = infer_speaker_from_event(name_buf);
+                            ev.duration_sec = 0.f;
+                            ev.timestamp_ms = now_ms;
+                            emit(ev);
+                        }
+                    } else if (debug_capture_) {
+                        ++debug_log_budget_;
+                        NXLOG_I(kTag, "[SoundLive] event='%s' playing_id=%u game_obj=0x%llx cat=%u combat=%d",
+                                name_buf, playing_id, static_cast<unsigned long long>(game_obj_id),
+                                category, in_combat ? 1 : 0);
                     }
                 }
             }

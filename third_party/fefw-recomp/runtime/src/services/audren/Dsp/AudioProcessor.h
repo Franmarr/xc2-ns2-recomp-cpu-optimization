@@ -262,7 +262,8 @@ class AudioProcessor {
             const int64_t giveUp = ElapsedNanoseconds() + 8 * increment;
 
             while (level > TargetQueuedNanoseconds && ElapsedNanoseconds() < giveUp) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const int64_t sleep_ms = std::clamp<int64_t>((level - TargetQueuedNanoseconds) / 2000000, 1, 3);
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 
                 level = DeviceQueuedNanoseconds();
             }
@@ -297,8 +298,8 @@ class AudioProcessor {
         }
 
         while (timeNow < _lastTime + increment) {
-            // C# _event.WaitOne(1): a 1 ms wait on an event that is never set.
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const int64_t sleep_ms = std::clamp<int64_t>((_lastTime + increment - timeNow) / 2000000, 1, 3);
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 
             timeNow = ElapsedNanoseconds();
         }

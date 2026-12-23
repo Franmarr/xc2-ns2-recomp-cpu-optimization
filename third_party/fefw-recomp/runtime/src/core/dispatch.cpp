@@ -59,7 +59,7 @@ struct FnCacheEntry {
     uint64_t addr;
     GuestFn fn;
 };
-constexpr size_t kFnCache = 8192;
+constexpr size_t kFnCache = 1024;
 thread_local FnCacheEntry t_fn_cache[kFnCache];
 thread_local uint32_t t_fn_epoch = 0;
 

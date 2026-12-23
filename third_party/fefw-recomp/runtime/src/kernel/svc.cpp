@@ -197,7 +197,9 @@ static void note_fail(::Ctx* c, uint32_t number, uint64_t pc) {
     switch (number) { case 0x0B: case 0x18: case 0x1C: case 0x1D: return; default: break; }
     static std::atomic<uint64_t> seen[4];
     const uint64_t bit = 1ull << (number & 63);
-    if (seen[(number >> 6) & 3].fetch_or(bit) & bit) return;
+    auto& slot = seen[(number >> 6) & 3];
+    if (slot.load(std::memory_order_relaxed) & bit) return;
+    if (slot.fetch_or(bit, std::memory_order_relaxed) & bit) return;
     NXLOG_W("svc", "%s (%u) -> 0x%X at %s", svc_name(number), number, r, module_describe(pc).c_str());
 }
 // Defined with the movie decoder (src/media/video_codec.cpp): the decoder workers cannot execute guest code, so the events they

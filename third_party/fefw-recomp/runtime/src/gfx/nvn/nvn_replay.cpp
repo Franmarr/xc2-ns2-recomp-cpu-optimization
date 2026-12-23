@@ -2041,7 +2041,26 @@ struct FbClone {
     uint64_t last = 0;                                     // serial of the last submission that used the copy
 };
 std::unordered_map<Texture*, FbClone> g_fb_clone;          // attachment -> its copy (same shape, no storage in game memory)
-std::unordered_map<Texture*, Texture*> g_fb_use;           // attachment -> the copy the current draw samples
+// Inline flat map (<= 8 color attachments in Vulkan): zero heap allocations / hash bucket resets per draw.
+struct FbUseMap {
+    struct Entry { Texture* key; Texture* val; };
+    Entry items[16];
+    uint32_t n = 0;
+    void clear() { n = 0; }
+    bool empty() const { return n == 0; }
+    Texture* find_val(const Texture* k) const {
+        for (uint32_t i = 0; i < n; ++i)
+            if (items[i].key == k) return items[i].val;
+        return nullptr;
+    }
+    bool count(const Texture* k) const { return find_val(k) != nullptr; }
+    void set(Texture* k, Texture* v) {
+        for (uint32_t i = 0; i < n; ++i)
+            if (items[i].key == k) { items[i].val = v; return; }
+        if (n < 16) items[n++] = {k, v};
+    }
+};
+FbUseMap g_fb_use;                                         // attachment -> the copy the current draw samples
 std::unordered_set<Texture*> g_fb_valid;                   // attachments whose FbClone snapshot is reusable across consecutive barrier-free feedback draws
 bool g_fb_seen = false;                                    // the last check found a feedback binding: check every draw until it goes away
 // [nvn] fb_memo (round 45): the scan below is the replay's largest remaining cost (~2.2 us/draw, 31% of setup) because the engine
@@ -2201,13 +2220,12 @@ void feedback_prepare(const ProgLayout& pl) {
                 for (uint32_t i = 0; i < S.ncolor; ++i) {
                     if (shares_image(r.tex, S.color_tex[i].get())) g_color_feedback |= (1u << i);
                 }
-                g_fb_use[r.tex] = r.tex;
-                {
-                    static std::set<std::string> told_hw;
+                g_fb_use.set(r.tex, r.tex);
+                if (!S.stage[kFragment] || !S.stage[kFragment]->told_hw_fb) {
+                    if (S.stage[kFragment]) S.stage[kFragment]->told_hw_fb = 1;
                     const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
-                    if (told_hw.insert(fsh).second)
-                        NXLOG_I(kTag, "feedback loop (hw): fs %s samples its own colour attachment %u (%s %dx%d) in-place (zero copy)", fsh, r.tex->id,
-                                r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
+                    NXLOG_I(kTag, "feedback loop (hw): fs %s samples its own colour attachment %u (%s %dx%d) in-place (zero copy)", fsh, r.tex->id,
+                            r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
                 }
                 continue;
             }
@@ -2219,7 +2237,7 @@ void feedback_prepare(const ProgLayout& pl) {
         // the snapshot taken before the first draw — matching console texture-cache semantics and avoiding ~96 full-screen
         // 1440p copies and 5-MRT pass breaks per frame (~30 ms GPU saved in Uraya).
         if (fb_reuse && g_fb_valid.count(r.tex)) {
-            g_fb_use[r.tex] = c;
+            g_fb_use.set(r.tex, c);
             continue;
         }
         end_pass();
@@ -2239,13 +2257,12 @@ void feedback_prepare(const ProgLayout& pl) {
         tex_mark_gpu_written(c);
         tex_transition(c, *F, tex_sampled_layout(c));
         g_fb_valid.insert(r.tex);
-        g_fb_use[r.tex] = c;
-        {   // one line per fragment shader that samples its own colour attachment (HANDOVER 51: which draws the copy covers)
-            static std::set<std::string> told;
+        g_fb_use.set(r.tex, c);
+        if (!S.stage[kFragment] || !S.stage[kFragment]->told_copy_fb) {
+            if (S.stage[kFragment]) S.stage[kFragment]->told_copy_fb = 1;
             const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
-            if (told.insert(fsh).second)
-                NXLOG_I(kTag, "feedback copy: fs %s samples its own colour attachment %u (%s %dx%d): the copy is bound for this draw", fsh, r.tex->id,
-                        r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
+            NXLOG_I(kTag, "feedback copy: fs %s samples its own colour attachment %u (%s %dx%d): the copy is bound for this draw", fsh, r.tex->id,
+                    r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
         }
         counters().copies.fetch_add(1, std::memory_order_relaxed);
         gstamp("feedback copy");
@@ -3348,10 +3365,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             bool force_no_layers = false;
             bool hw_fb_loop = false;
             if (r_tex && !g_fb_use.empty()) {
-                const auto fb = g_fb_use.find(r_tex);
-                if (fb != g_fb_use.end()) {
-                    if (fb->second == r_tex) hw_fb_loop = true;    // VK_EXT_attachment_feedback_loop_layout: sample attachment in-place
-                    else r_tex = fb->second;                       // fallback: sample the FbClone copy made before this draw
+                if (Texture* fb = g_fb_use.find_val(r_tex)) {
+                    if (fb == r_tex) hw_fb_loop = true;            // VK_EXT_attachment_feedback_loop_layout: sample attachment in-place
+                    else r_tex = fb;                               // fallback: sample the FbClone copy made before this draw
                 }
             }
             if (r_tex && !g_vol3d_use.empty() && wants_vol3d(b, r_ref)) {   // a sampler3D over 2D storage samples the 3D copy (vol3d_prepare)
@@ -3753,8 +3769,7 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
         Texture* tex = resolve_texture_ref(d, tmp).tex;   // only the texture is used below
         if (!tex) continue;
         if (!g_fb_use.empty()) {
-            const auto fb = g_fb_use.find(tex);
-            if (fb != g_fb_use.end()) tex = fb->second;
+            if (Texture* fb = g_fb_use.find_val(tex)) tex = fb;
         }
         float s = tex_scale(tex);
         if (s == 1.0f) continue;
@@ -4731,7 +4746,9 @@ void earlyz_mask_plan(const ProgLayout& pl) {
                     S.stage[kFragment]->hash.c_str());
         return;
     }
-    if (early_fragment_tests_patched(S.stage[kFragment]->hash)) {
+    const ShaderInfo* ezm_fs = S.stage[kFragment];
+    if (ezm_fs->early_ft_cached < 0) ezm_fs->early_ft_cached = early_fragment_tests_patched(ezm_fs->hash) ? 1 : 0;
+    if (ezm_fs->early_ft_cached != 0) {
         static std::unordered_set<const ShaderInfo*> s_ezm_hw;
         if (s_ezm_hw.insert(S.stage[kFragment]).second)
             NXLOG_I(kTag, "earlyz_mask: fs %s uses hardware early fragment tests — skipping per-draw mask rebuild",
@@ -6582,7 +6599,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         memory_barrier(F->cb);     // the copies into the shadows before the dispatch reads them
         gstamp("shadow in");
     }
-    {
+    if (device().features().device_diagnostic_checkpoints) {
         char cp[96];
         std::snprintf(cp, sizeof cp, "cs %s %ux%ux%u%s", cs->hash.substr(0, 8).c_str(), x, y, z, indirect ? " ind" : "");
         device().cmd_checkpoint(F->cb, cp);
@@ -7248,7 +7265,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     const uint32_t mirror = p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT);
     if (mirror) log_once("copy-mirror", "CopyTextureToTexture with mirror flags: copied as a mirrored blit");
     const bool copy_only = same_size && same_fmt && !mirror;
-    {
+    if (device().features().device_diagnostic_checkpoints) {
         char cp[96];
         std::snprintf(cp, sizeof cp, "%s t%u(%ux%u)->t%u(%ux%u)", copy_only ? "copy" : "blit",
                       s ? s->id : 0u, static_cast<unsigned>(sr.w), static_cast<unsigned>(sr.h),

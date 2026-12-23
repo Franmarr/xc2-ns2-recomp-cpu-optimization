@@ -22,6 +22,9 @@ void config_load_string(const char* text);
 void config_clear();
 // Programmatic override, as if it were in the ini (tests, command-line options). Env still wins over it.
 void config_set(const char* section, const char* key, const char* value);
+// Monotonically increasing counter bumped whenever config_load_*, config_clear, config_set, or config_write* mutates the ini table.
+// Hot per-frame paths can compare this against a cached value to skip repeated config_get_* lookups when nothing changed.
+uint64_t config_generation();
 
 std::string config_get_str(const char* section, const char* key, const char* def = "");
 int64_t config_get_int(const char* section, const char* key, int64_t def = 0);      // decimal, 0x hex, optional k/m/g suffix not supported

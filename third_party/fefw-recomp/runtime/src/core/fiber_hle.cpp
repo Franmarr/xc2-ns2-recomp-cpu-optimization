@@ -181,7 +181,8 @@ void hle_switch_to_fiber(Ctx* c) {
 void hle_get_current_fiber(Ctx* c) {
     HostFiber* cur = current_or_convert(c);
     c->x[0] = cur ? cur->guest : 0;
-    if (std::getenv("NXRT_FIBER_TRACE")) {
+    static const bool trace = std::getenv("NXRT_FIBER_TRACE") != nullptr;
+    if (trace) {
         static std::atomic<unsigned> n{0};
         const unsigned k = ++n;
         if (k <= 20 || (k % 5000) == 0)

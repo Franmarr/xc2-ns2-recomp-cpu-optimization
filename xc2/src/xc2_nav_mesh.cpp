@@ -1473,6 +1473,7 @@ struct WorkerState {
 
     // Output snapshot
     PathResult result;
+    uint64_t res_gen = 0;
 
     // Cached LVLB lists & lazy-loaded common_gmk.bdat (for 3-level cross-map skip-travel lookup)
     std::unordered_map<std::string, std::vector<LvbLandmark>> lvb_cache;
@@ -1524,6 +1525,7 @@ void worker_loop() {
                 ws().result.map_res = map_res;
                 ws().result.loaded = true;
                 ws().result.reachable = false;
+                ws().result.gen = ++ws().res_gen;
                 continue;
             }
             failed_map.clear();
@@ -1550,6 +1552,7 @@ void worker_loop() {
         }
 
         std::lock_guard<std::mutex> lk(ws().mu);
+        pr.gen = ++ws().res_gen;
         ws().result = std::move(pr);
     }
 }
@@ -1636,7 +1639,9 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                 wake = true;
             }
         }
-        out = ws().result;
+        if (out.gen != ws().result.gen) {
+            out = ws().result;
+        }
     }
     if (wake) ws().cv.notify_one();
 }

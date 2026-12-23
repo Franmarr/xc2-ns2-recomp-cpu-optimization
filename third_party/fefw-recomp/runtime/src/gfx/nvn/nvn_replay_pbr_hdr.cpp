@@ -1243,11 +1243,18 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
 void replay_scene_upscale_for_draw(const ProgLayout& pl) {
     g_su_tex = nullptr;
     g_su_view = VK_NULL_HANDLE;
+    if (!extras::pbr_lighting_wanted() && !extras::temporal_wanted() && !extras::scene_upscale_wanted()) return;
     const ShaderInfo* fs = replay_host_stage(kFragment);
     const uint32_t ncolor = replay_host_ncolor();
     Texture* target = replay_host_color_tex(0);
-    const bool is_generic_tm = fs && ncolor > 0 && target && extras::hdr_is_tonemap(fs->spirv, fs->hash);
-    const bool is_xc2_tm = fs && ncolor > 0 && target && extras::hdr_is_xc2_tonemap(fs->spirv, fs->hash);
+    if (!fs || ncolor == 0 || !target) return;
+    if (fs->tonemap_cached_gen != fs->gen) {
+        fs->tonemap_cached = extras::hdr_is_tonemap(fs->spirv, fs->hash) ? 1 : 0;
+        fs->xc2_tonemap_cached = extras::hdr_is_xc2_tonemap(fs->spirv, fs->hash) ? 1 : 0;
+        fs->tonemap_cached_gen = fs->gen;
+    }
+    const bool is_generic_tm = fs->tonemap_cached != 0;
+    const bool is_xc2_tm = fs->xc2_tonemap_cached != 0;
     if (!is_generic_tm && !is_xc2_tm) return;
 
     Frame* F = replay_host_frame();

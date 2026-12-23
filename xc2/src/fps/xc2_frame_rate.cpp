@@ -44,13 +44,77 @@ namespace {
 // the virtual every frame; ours has to be checked - if the game caches it at boot, this write lands before the read either way.)
 static std::atomic<float> g_fps_limiter_step{1.0f / 60.0f};
 static std::atomic<float> g_fps_game_step{1.0f / 60.0f};
+static std::atomic<int64_t> g_teardown_fps{60};
 static uint64_t g_fps_main_base = 0;
+
+struct FpsFollow301 {
+    std::atomic<bool> active{false};
+    uint64_t main_base = 0;
+    int64_t base_fps = 0;
+    int64_t cutscene_fps = 0;
+    bool follow = false;
+    nxrt::FrameLimiter* limiter = nullptr;
+    std::atomic<uint64_t> last_ms{0};
+    std::mutex mu;
+    int64_t cur_fps = 0;
+    bool was_rt_cutscene = false;
+};
+static FpsFollow301 g_follow_301;
+
+// Runs on the game's own frame boundary (host_vsync_period_301 / renderSyncSys), throttled to >= 8 ms via
+// GetTickCount64() (~2 ns, zero syscalls), eliminating the old 250 Hz detached polling thread on retail 3.0.1.
+static void tick_fps_follow_301() {
+    if (!g_follow_301.active.load(std::memory_order_acquire)) return;
+    const uint64_t now_ms = ::GetTickCount64();
+    uint64_t prev_ms = g_follow_301.last_ms.load(std::memory_order_relaxed);
+    if (prev_ms != 0 && now_ms - prev_ms < 8u) return;
+    if (!g_follow_301.last_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) return;
+
+    std::lock_guard<std::mutex> lk(g_follow_301.mu);
+    constexpr uint64_t kCutsceneFlagOff = 0xedf1a0ull;
+    const bool in_movie = nxrt::media::is_movie_playing();
+    bool in_rt_cutscene = false;
+    const uint64_t flag_addr = g_follow_301.main_base + kCutsceneFlagOff;
+    if (nxrt::mem::is_mapped(flag_addr, 1)) {
+        uint8_t flag = 0;
+        std::memcpy(&flag, reinterpret_cast<const void *>(flag_addr), 1);
+        in_rt_cutscene = (flag & 1u) != 0;
+        if (in_rt_cutscene != g_follow_301.was_rt_cutscene) {
+            g_follow_301.was_rt_cutscene = in_rt_cutscene;
+            NXLOG_I("xc2", "real-time cutscene %s (main+0xedf1a0=0x%02x)",
+                    in_rt_cutscene ? "starts" : "ends", static_cast<unsigned>(flag));
+        }
+    }
+    const bool in_cutscene = in_movie || in_rt_cutscene;
+    const int64_t want_fps = (in_cutscene && g_follow_301.cutscene_fps > 0 && g_follow_301.cutscene_fps < g_follow_301.base_fps)
+                                 ? g_follow_301.cutscene_fps
+                                 : g_follow_301.base_fps;
+    if (want_fps != g_follow_301.cur_fps) {
+        g_follow_301.cur_fps = want_fps;
+        g_teardown_fps.store(g_follow_301.cur_fps, std::memory_order_relaxed);
+        nxrt::set_present_interval_hz(static_cast<double>(g_follow_301.cur_fps));
+        nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(g_follow_301.cur_fps));
+        g_follow_301.limiter->set_target_fps(static_cast<double>(g_follow_301.cur_fps));
+        NXLOG_I("xc2", "frame rate -> %lld fps (%s)", static_cast<long long>(g_follow_301.cur_fps),
+                in_movie ? "AV1 movie" : in_rt_cutscene ? "real-time cutscene" : "gameplay");
+    }
+    const double target = 1.0 / static_cast<double>(g_follow_301.cur_fps);
+    g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
+    double step = target;
+    if (g_follow_301.follow) {
+        const double recent_ms = g_follow_301.limiter->recent_mean_ms(5, 250.0);
+        if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
+        step = (std::min)(step, 1.0 / 15.0);
+    }
+    g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
+}
 
 // Retail 3.0.1 vsync-period virtual override (main+0xba1320, vtable slot +0xc8 at main+0xe62780; zero direct BL callers).
 // Separates NS1-style dual words without binary patching:
 //   - renderSyncSys limiter (lr = main+0xb8eb4c / 0xb8ebd0) receives exact target step (1/90 gameplay, 1/60 cutscene), never self-locking;
 //   - getFrameStep (0xb865bc, 0xb8e540) receives the 5-frame real-time moving average so gameplay/hair/cloth keep 1.0x real time.
 static void host_vsync_period_301(::Ctx *c) {
+    tick_fps_follow_301();
     const uint64_t mb = g_fps_main_base;
     int32_t iv = 1;
     const uint64_t iv_addr = mb + 0xe95460;   // retail 3.0.1 vsync interval (written to 1 at boot by 0x735300)
@@ -83,7 +147,6 @@ static void host_vsync_period_301(::Ctx *c) {
     c->v[0].f[0] = step / static_cast<float>(iv);
 }
 
-static std::atomic<int64_t> g_teardown_fps{60};
 static nxrt::GuestFn g_orig_821b40 = nullptr;
 static nxrt::GuestFn g_orig_822570 = nullptr;
 static nxrt::GuestFn g_orig_822600 = nullptr;
@@ -280,46 +343,19 @@ void arm_frame_rate(uint64_t main_base, nxrt::FrameLimiter* limiter) {
         nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(fps));
         const bool follow = nxrt::config_get_bool("xc2", "fps_follow", true);
         if ((!follow && cutscene_fps <= 0) || !limiter) return;
-        std::thread([main_base, fps, cutscene_fps, follow, limiter] {
-            constexpr uint64_t kCutsceneFlagOff = 0xedf1a0ull;
-            int64_t cur_fps = fps;
-            bool was_rt_cutscene = false;
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(4));
-                const bool in_movie = nxrt::media::is_movie_playing();
-                bool in_rt_cutscene = false;
-                const uint64_t flag_addr = main_base + kCutsceneFlagOff;
-                if (nxrt::mem::is_mapped(flag_addr, 1)) {
-                    uint8_t flag = 0;
-                    std::memcpy(&flag, reinterpret_cast<const void *>(flag_addr), 1);
-                    in_rt_cutscene = (flag & 1u) != 0;
-                    if (in_rt_cutscene != was_rt_cutscene) {
-                        was_rt_cutscene = in_rt_cutscene;
-                        NXLOG_I("xc2", "real-time cutscene %s (main+0xedf1a0=0x%02x)", in_rt_cutscene ? "starts" : "ends", static_cast<unsigned>(flag));
-                    }
-                }
-                const bool in_cutscene = in_movie || in_rt_cutscene;
-                const int64_t want_fps = (in_cutscene && cutscene_fps > 0 && cutscene_fps < fps) ? cutscene_fps : fps;
-                if (want_fps != cur_fps) {
-                    cur_fps = want_fps;
-                    g_teardown_fps.store(cur_fps, std::memory_order_relaxed);
-                    nxrt::set_present_interval_hz(static_cast<double>(cur_fps));
-                    nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(cur_fps));
-                    limiter->set_target_fps(static_cast<double>(cur_fps));
-                    NXLOG_I("xc2", "frame rate -> %lld fps (%s)", static_cast<long long>(cur_fps),
-                            in_movie ? "AV1 movie" : in_rt_cutscene ? "real-time cutscene" : "gameplay");
-                }
-                const double target = 1.0 / static_cast<double>(cur_fps);
-                g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
-                double step = target;
-                if (follow) {
-                    const double recent_ms = limiter->recent_mean_ms(5, 250.0);
-                    if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
-                    step = (std::min)(step, 1.0 / 15.0);
-                }
-                g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
-            }
-        }).detach();
+        {
+            std::lock_guard<std::mutex> lk(g_follow_301.mu);
+            g_follow_301.main_base = main_base;
+            g_follow_301.base_fps = fps;
+            g_follow_301.cutscene_fps = cutscene_fps;
+            g_follow_301.follow = follow;
+            g_follow_301.limiter = limiter;
+            g_follow_301.cur_fps = fps;
+            g_follow_301.was_rt_cutscene = false;
+            g_follow_301.last_ms.store(0, std::memory_order_relaxed);
+        }
+        g_follow_301.active.store(true, std::memory_order_release);
+        tick_fps_follow_301();
         return;
     }
     // [xc2] fps_interval (default 2): the game's "vsyncs per frame". 2 with period 1/(2 fps) is the shipping arrangement;
@@ -342,7 +378,7 @@ void arm_frame_rate(uint64_t main_base, nxrt::FrameLimiter* limiter) {
         const uint64_t holder = main_base + 0x11c5378;
         std::thread([holder, nvsync] {
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 if (!nxrt::mem::is_mapped(holder, 8)) continue;
                 uint64_t obj = 0;
                 std::memcpy(&obj, reinterpret_cast<const void*>(holder), 8);
@@ -405,6 +441,7 @@ void arm_frame_boundary(uint64_t main_base) {
             NXLOG_I("xc2", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
                     static_cast<unsigned long long>(c->x[30]));
         }
+        tick_fps_follow_301();
         nxrt::play::frame_boundary_tick();
         return 0;
     });

@@ -22,8 +22,9 @@
 namespace nxrt {
 
 namespace {
-constexpr double kMinMarginNs = 300000.0;   // 0.3 ms: the spin always covers at least this much
-constexpr double kMaxMarginNs = 3000000.0;  // 3 ms: the spin never covers more than this
+constexpr double kMinMarginNs = 200000.0;        // 0.2 ms: the spin always covers at least this much
+constexpr double kMaxMarginNs = 1000000.0;       // 1.0 ms: cap the busy-spin window to avoid burning CPU/thermals
+constexpr double kMaxSampleOverNs = 1500000.0;   // clamp single OS scheduling spikes so one hitch does not pin spin high
 constexpr double kMaxCarryPeriods = 0.1;    // a late frame is made up for by at most this fraction of a period (no bursts)
 constexpr double kResyncPeriods = 4.0;      // a schedule more than this many periods behind restarts from now
 constexpr std::size_t kRing = 8192;         // frame intervals kept for stats()
@@ -49,8 +50,8 @@ struct FrameLimiter::Impl {
     uint64_t overran_frames = 0;             // frames that did not have to wait
     uint64_t last_wait = 0, last_late = 0;
 
-    // Used only by begin_frame, which is called from one thread per limiter.
-    double overshoot_ema_ns = 0.0;  // average of (actual wake - requested wake) of the timer
+    // Updated by coarse_wait_timer from any thread that paces on this limiter (main + render thread).
+    std::atomic<double> overshoot_ema_ns{0.0};  // average of (actual wake - requested wake) of the timer
 
     void record_locked(uint64_t t) {
         if (has_prev) {
@@ -64,7 +65,8 @@ struct FrameLimiter::Impl {
 
     // How long before the target the timer stops and the spin takes over.
     uint64_t margin_ns() const {
-        const double m = std::min(std::max(kMinMarginNs, 2.0 * overshoot_ema_ns), kMaxMarginNs);
+        const double ema = overshoot_ema_ns.load(std::memory_order_relaxed);
+        const double m = std::min(std::max(kMinMarginNs, 2.0 * ema), kMaxMarginNs);
         return static_cast<uint64_t>(m);
     }
 
@@ -82,8 +84,10 @@ struct FrameLimiter::Impl {
         WaitForSingleObject(tl_timer, static_cast<DWORD>(coarse_ns / 1000000ull) + 50);
         const uint64_t woke = FrameLimiter::now_ns();
         const uint64_t requested = set_at + coarse_ns;
-        const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
-        overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
+        const double raw_over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
+        const double over = std::min(raw_over, kMaxSampleOverNs);
+        const double prev = overshoot_ema_ns.load(std::memory_order_relaxed);
+        overshoot_ema_ns.store(prev * 0.875 + over * 0.125, std::memory_order_relaxed);
         return true;
     }
 
@@ -93,9 +97,10 @@ struct FrameLimiter::Impl {
             const uint64_t t = FrameLimiter::now_ns();
             if (t >= target) return;
             const uint64_t remaining = target - t;
-            if (remaining > margin_ns()) {
+            const uint64_t margin = margin_ns();
+            if (remaining > margin) {
                 if (timer) {
-                    if (coarse_wait_timer(remaining - margin_ns())) continue;
+                    if (coarse_wait_timer(remaining - margin)) continue;
                     // The timer call failed: spin the rest.
                 } else {
                     Sleep(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod

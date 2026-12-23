@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -28,6 +30,29 @@ struct AtomicConfig {
 };
 
 AtomicConfig g_cfg;
+std::mutex g_hook_mu;
+uint64_t g_main_base = 0;
+std::vector<uint32_t> g_lod_hooks;
+std::vector<uint32_t> g_npc_hooks;
+std::atomic<uint64_t> g_last_config_gen{0};
+std::atomic<int> g_last_world_lod{-1};
+
+constexpr uint64_t kNpcS3Sites[] = {
+    0x67ea20ULL, 0x67eb50ULL, 0x67ec80ULL, 0x67edb0ULL,
+    0x687d28ULL, 0x687e4cULL, 0x68188cULL, 0x681e88ULL,
+    0x69e904ULL, 0x69eb64ULL, 0x6a7bf0ULL, 0x6a7cb4ULL, 0x6a7e04ULL,
+    0x67012cULL, 0x6762b4ULL, 0x676390ULL, 0x6802c0ULL, 0x680420ULL,
+    0x6824e0ULL, 0x6949fcULL, 0x694d30ULL, 0x69708cULL, 0x697238ULL,
+    0x6a1454ULL, 0x6a8d6cULL, 0x6a9088ULL,
+};
+constexpr uint64_t kNpcS1Sites[] = {
+    0x67ea48ULL, 0x67eb78ULL, 0x67eca8ULL, 0x67edd8ULL,
+    0x687d3cULL, 0x687e60ULL, 0x687f58ULL, 0x6818a0ULL, 0x681e9cULL,
+    0x69e918ULL, 0x69eb8cULL, 0x6a7c04ULL, 0x6a7cc8ULL, 0x6a7e18ULL,
+    0x670154ULL, 0x6762c8ULL, 0x6763a4ULL, 0x6802e8ULL, 0x680448ULL,
+    0x6824f4ULL, 0x694a24ULL, 0x694d58ULL, 0x6970b4ULL, 0x697260ULL,
+    0x6a1468ULL, 0x6a8d80ULL, 0x6a909cULL,
+};
 
 Config load_snapshot() {
     Config c;
@@ -69,8 +94,8 @@ void store_config(const Config& c) {
 // ---- Model / Prop / Static Map LOD hooks ----------------------------------------------------------------------------
 
 void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[2].f[0] > 0.0f && c->v[2].f[0] < kSentinelDist) {
         c->v[2].f[0] *= (m * m);
@@ -78,15 +103,15 @@ void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
 }
 
 void hook_lod_bvh_sq(::Ctx* c, uint64_t, void*) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const float m = cfg.lod_dist_mult;
     c->v[2].f[0] = scale_map_lod_dist_sq(c->v[2].f[0], m, cfg.lod_smart_cap);
 }
 
 void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     if (m > kMultEpsilon && c->v[vreg].f[0] > 0.0f && c->v[vreg].f[0] < kSentinelDist) {
@@ -95,22 +120,23 @@ void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
 }
 
 void hook_lod_map_smart(::Ctx* c, uint64_t, void* user) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     c->v[vreg].f[0] = scale_map_lod_dist(c->v[vreg].f[0], m, cfg.lod_smart_cap);
 }
 
 void hook_lod_shadow_pass(::Ctx* c, uint64_t, void*) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed) ||
+        !g_cfg.lod_affect_shadow.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance || !cfg.lod_affect_shadow) return;
     c->v[0].f[0] = scale_map_lod_dist(c->v[0].f[0], cfg.lod_dist_mult, cfg.lod_smart_cap);
 }
 
 void hook_lod_stream_v0(::Ctx* c, uint64_t, void*) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[0].f[0] > 0.0f && c->v[0].f[0] < kSentinelDist) {
         c->v[0].f[0] *= (m > kStreamMaxMult) ? kStreamMaxMult : m;
@@ -120,8 +146,8 @@ void hook_lod_stream_v0(::Ctx* c, uint64_t, void*) {
 // ---- NPC / Crowd / Field Entity Pop-In hooks ------------------------------------------------------------------------
 
 void hook_npc_pop_thresh(::Ctx* c, uint64_t addr, void* user) {
+    if (!g_cfg.draw_distance.load(std::memory_order_relaxed)) return;
     const Config cfg = load_snapshot();
-    if (!cfg.draw_distance) return;
     const uint64_t packed = reinterpret_cast<uintptr_t>(user);
     const int vreg = static_cast<int>(packed & 0xFFu);
     const auto kind = static_cast<NpcPopKind>((packed >> 8) & 0xFFu);
@@ -132,10 +158,50 @@ void hook_npc_pop_thresh(::Ctx* c, uint64_t addr, void* user) {
     }
 }
 
-void arm_npc_site(uint64_t main_base, uint64_t rva, int vreg) {
+uint32_t arm_npc_site(uint64_t main_base, uint64_t rva, int vreg) {
     const NpcPopKind kind = classify_npc_pop_rva(rva);
     const uintptr_t packed = static_cast<uintptr_t>((static_cast<uint32_t>(kind) << 8) | static_cast<uint32_t>(vreg));
-    nxrt::hook_add_inline(main_base + rva, hook_npc_pop_thresh, reinterpret_cast<void*>(packed));
+    return nxrt::hook_add_inline(main_base + rva, hook_npc_pop_thresh, reinterpret_cast<void*>(packed));
+}
+
+// Registers the 11 LOD hooks only when draw_distance is on, and the 53 NPC hooks only when npc_dist_mult > 1.0x.
+// When disabled (the default), zero inline hooks fire on every scene-graph / actor-culling iteration.
+void apply_hooks_locked(const Config& c) {
+    if (!g_main_base) return;
+    const bool want_lod = c.draw_distance;
+    const bool want_npc = c.draw_distance && c.npc_dist_mult > kMultEpsilon;
+
+    if (want_lod && g_lod_hooks.empty()) {
+        g_lod_hooks.reserve(11);
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x817270ULL, hook_lod_simd_v2_sq));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x819210ULL, hook_lod_simd_v2_sq));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x88e8d0ULL, hook_lod_bvh_sq));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x8173c4ULL, hook_lod_reg_lin, reinterpret_cast<void*>(8)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x8193e4ULL, hook_lod_reg_lin, reinterpret_cast<void*>(1)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x81d290ULL, hook_lod_reg_lin, reinterpret_cast<void*>(2)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x812e14ULL, hook_lod_reg_lin, reinterpret_cast<void*>(11)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x88ea68ULL, hook_lod_map_smart, reinterpret_cast<void*>(8)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x890b38ULL, hook_lod_map_smart, reinterpret_cast<void*>(2)));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x88f910ULL, hook_lod_shadow_pass));
+        g_lod_hooks.push_back(nxrt::hook_add_inline(g_main_base + 0x828ab4ULL, hook_lod_stream_v0));
+    } else if (!want_lod && !g_lod_hooks.empty()) {
+        for (uint32_t id : g_lod_hooks) {
+            if (id) nxrt::hook_remove(id);
+        }
+        g_lod_hooks.clear();
+    }
+
+    if (want_npc && g_npc_hooks.empty()) {
+        g_npc_hooks.reserve(sizeof(kNpcS3Sites) / sizeof(kNpcS3Sites[0]) +
+                            sizeof(kNpcS1Sites) / sizeof(kNpcS1Sites[0]));
+        for (uint64_t rva : kNpcS3Sites) g_npc_hooks.push_back(arm_npc_site(g_main_base, rva, 3));
+        for (uint64_t rva : kNpcS1Sites) g_npc_hooks.push_back(arm_npc_site(g_main_base, rva, 1));
+    } else if (!want_npc && !g_npc_hooks.empty()) {
+        for (uint32_t id : g_npc_hooks) {
+            if (id) nxrt::hook_remove(id);
+        }
+        g_npc_hooks.clear();
+    }
 }
 
 constexpr nxrt::play::GameChoiceOption kLodMultOpts[] = {
@@ -207,7 +273,20 @@ constexpr nxrt::play::GameChoice kDrawDistanceChoices[] = {
 }  // namespace
 
 void sync_config() {
-    store_config(read_config_from_ini());
+    const uint64_t cgen = nxrt::config_generation();
+    const int wlod = nxrt::extras::world_lod_enabled() ? 1 : 0;
+    if (cgen == g_last_config_gen.load(std::memory_order_acquire) &&
+        wlod == g_last_world_lod.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    const uint64_t cur_gen = nxrt::config_generation();
+    const int cur_wlod = nxrt::extras::world_lod_enabled() ? 1 : 0;
+    const Config c = read_config_from_ini();
+    store_config(c);
+    apply_hooks_locked(c);
+    g_last_world_lod.store(cur_wlod, std::memory_order_release);
+    g_last_config_gen.store(cur_gen, std::memory_order_release);
 }
 
 bool draw_distance_enabled() {
@@ -220,46 +299,22 @@ const nxrt::play::GameChoice* f1_choices(unsigned* count) {
 }
 
 void arm_301(uint64_t main_base) {
-    const Config c = read_config_from_ini();
-    store_config(c);
+    Config c;
+    {
+        std::lock_guard<std::mutex> lk(g_hook_mu);
+        g_main_base = main_base;
+        const uint64_t cur_gen = nxrt::config_generation();
+        const int cur_wlod = nxrt::extras::world_lod_enabled() ? 1 : 0;
+        c = read_config_from_ini();
+        store_config(c);
+        apply_hooks_locked(c);
+        g_last_world_lod.store(cur_wlod, std::memory_order_release);
+        g_last_config_gen.store(cur_gen, std::memory_order_release);
+    }
 
     NXLOG_I("gfx_enh", "world_lod=%s (lod=%.2fx, smart_cap=%d, lod_shadow=%d, npc=%.2fx, pool_guard=%d)",
             c.draw_distance ? "on" : "off", c.lod_dist_mult, c.lod_smart_cap ? 1 : 0,
             c.lod_affect_shadow ? 1 : 0, c.npc_dist_mult, c.npc_pool_guard ? 1 : 0);
-
-    // 1. Model / Prop / Static Map LOD
-    nxrt::hook_add_inline(main_base + 0x817270ULL, hook_lod_simd_v2_sq);
-    nxrt::hook_add_inline(main_base + 0x819210ULL, hook_lod_simd_v2_sq);
-    nxrt::hook_add_inline(main_base + 0x88e8d0ULL, hook_lod_bvh_sq);
-    nxrt::hook_add_inline(main_base + 0x8173c4ULL, hook_lod_reg_lin, reinterpret_cast<void*>(8));
-    nxrt::hook_add_inline(main_base + 0x8193e4ULL, hook_lod_reg_lin, reinterpret_cast<void*>(1));
-    nxrt::hook_add_inline(main_base + 0x81d290ULL, hook_lod_reg_lin, reinterpret_cast<void*>(2));
-    nxrt::hook_add_inline(main_base + 0x812e14ULL, hook_lod_reg_lin, reinterpret_cast<void*>(11));
-    nxrt::hook_add_inline(main_base + 0x88ea68ULL, hook_lod_map_smart, reinterpret_cast<void*>(8));
-    nxrt::hook_add_inline(main_base + 0x890b38ULL, hook_lod_map_smart, reinterpret_cast<void*>(2));
-    nxrt::hook_add_inline(main_base + 0x88f910ULL, hook_lod_shadow_pass);
-    nxrt::hook_add_inline(main_base + 0x828ab4ULL, hook_lod_stream_v0);
-
-    // 3. NPC / Crowd / Field Entity Pop-In & Despawn thresholds (Y^2 in s3, XZ^2 in s1)
-    static constexpr uint64_t kNpcS3Sites[] = {
-        0x67ea20ULL, 0x67eb50ULL, 0x67ec80ULL, 0x67edb0ULL,
-        0x687d28ULL, 0x687e4cULL, 0x68188cULL, 0x681e88ULL,
-        0x69e904ULL, 0x69eb64ULL, 0x6a7bf0ULL, 0x6a7cb4ULL, 0x6a7e04ULL,
-        0x67012cULL, 0x6762b4ULL, 0x676390ULL, 0x6802c0ULL, 0x680420ULL,
-        0x6824e0ULL, 0x6949fcULL, 0x694d30ULL, 0x69708cULL, 0x697238ULL,
-        0x6a1454ULL, 0x6a8d6cULL, 0x6a9088ULL,
-    };
-    static constexpr uint64_t kNpcS1Sites[] = {
-        0x67ea48ULL, 0x67eb78ULL, 0x67eca8ULL, 0x67edd8ULL,
-        0x687d3cULL, 0x687e60ULL, 0x687f58ULL, 0x6818a0ULL, 0x681e9cULL,
-        0x69e918ULL, 0x69eb8cULL, 0x6a7c04ULL, 0x6a7cc8ULL, 0x6a7e18ULL,
-        0x670154ULL, 0x6762c8ULL, 0x6763a4ULL, 0x6802e8ULL, 0x680448ULL,
-        0x6824f4ULL, 0x694a24ULL, 0x694d58ULL, 0x6970b4ULL, 0x697260ULL,
-        0x6a1468ULL, 0x6a8d80ULL, 0x6a909cULL,
-    };
-    for (uint64_t rva : kNpcS3Sites) arm_npc_site(main_base, rva, 3);
-    for (uint64_t rva : kNpcS1Sites) arm_npc_site(main_base, rva, 1);
-
 }
 
 }  // namespace xc2::gfx_enhance

@@ -70,9 +70,8 @@ public:
 
 private:
     static bool down(int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; }
-    // A hotkey is polled once per presented frame, so a quick tap can fall between two polls (20-30 fps in the port). The low
-    // bit is set when the key went down since the previous call and is cleared by it, which catches that tap.
-    static bool tapped(int vk) { return (::GetAsyncKeyState(vk) & 0x0001) != 0; }
+    // Single GetAsyncKeyState syscall covering both held (0x8000) and tapped-since-last-poll (0x0001).
+    static bool pressed(int vk) { return (::GetAsyncKeyState(vk) & 0x8001) != 0; }
     void live(nxrt::hid::InputSnapshot &out);
 
     nxrt::gfx::Renderer* renderer_ = nullptr;
@@ -301,7 +300,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // and the capture is one slot, so at 60 fps only every tenth frame of a burst survives; raw frames come out in order
         // and consecutive, which is what a flicker that alternates per frame needs.
         static const bool shot_raw = std::getenv("NXRT_SHOT_RAW") != nullptr;
-        const bool f12 = down(VK_F12) || tapped(VK_F12);
+        const bool f12 = pressed(VK_F12);
         if (f12 && !f12_was_down) {
             if (down(VK_SHIFT)) {
                 nxrt::extras::pbr_request_diag_pack();
@@ -314,18 +313,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             }
         }
         f12_was_down = f12;
-        const bool f3 = down(VK_F3) || tapped(VK_F3);
+        const bool f3 = pressed(VK_F3);
         if (f3 && !f3_was_down) {
             if (down(VK_SHIFT)) xc2::nav::cycle_color();
             else                xc2::nav::toggle();
         }
         f3_was_down = f3;
         static bool f4_was_down = false;
-        const bool f4 = down(VK_F4) || tapped(VK_F4);
+        const bool f4 = pressed(VK_F4);
         if (f4 && !f4_was_down) nxrt::play::toggle_picker();
         f4_was_down = f4;
         static bool f5_was_down = false;
-        const bool f5 = down(VK_F5) || tapped(VK_F5);
+        const bool f5 = pressed(VK_F5);
         if (f5 && !f5_was_down) {
             if (down(VK_CONTROL))    xc2::voice::toggle_log();
             else if (down(VK_SHIFT)) xc2::voice::cycle_density();
@@ -334,15 +333,15 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         f5_was_down = f5;
         if (xc2::voice::debug_enabled()) {
             static bool f6_was_down = false;
-            const bool f6 = down(VK_F6) || tapped(VK_F6);
+            const bool f6 = pressed(VK_F6);
             if (f6 && !f6_was_down) xc2::voice::trigger_mock(0);
             f6_was_down = f6;
             static bool f7_was_down = false;
-            const bool f7 = down(VK_F7) || tapped(VK_F7);
+            const bool f7 = pressed(VK_F7);
             if (f7 && !f7_was_down) xc2::voice::trigger_mock(1);
             f7_was_down = f7;
             static bool f8_was_down = false;
-            const bool f8 = down(VK_F8) || tapped(VK_F8);
+            const bool f8 = pressed(VK_F8);
             if (f8 && !f8_was_down) xc2::voice::toggle_mock_combat_mode();
             f8_was_down = f8;
         }
@@ -393,7 +392,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (--f12_left == 0) NXLOG_I("input", "F12: wrote %s", path);
         }
         // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
-        const bool trace_key = (down(VK_F9) || tapped(VK_F9)) || (down(VK_CONTROL) && (down(VK_F11) || tapped(VK_F11)));
+        const bool trace_key = pressed(VK_F9) || (down(VK_CONTROL) && pressed(VK_F11));
         if (trace_key && !f11_was_down) {
             static const int trace_span = [] {
                 const char* s = std::getenv("NXRT_TRACE_SPAN");
@@ -421,13 +420,12 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // it. Left button down = one finger at the pointer, scaled from the window's client area to the 1280x720 touch screen.
     // XC2_NO_TOUCH=1 turns it off.
     static const bool touch_off = std::getenv("XC2_NO_TOUCH") != nullptr;
-    if (!touch_off && focused && own && !menu_blocked) {
+    if (!touch_off && focused && own && !menu_blocked && down(VK_LBUTTON)) {
         POINT pt{};
         RECT rc{};
         if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
             const int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
-            const bool lmb = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-            if (lmb && cw > 0 && ch > 0) {
+            if (cw > 0 && ch > 0) {
                 int tx = static_cast<int>(static_cast<long long>(pt.x) * 1280 / cw);
                 int ty = static_cast<int>(static_cast<long long>(pt.y) * 720 / ch);
                 tx = std::clamp(tx, 0, 1279);
@@ -658,7 +656,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // Off when [xc2] party_switch = false so LB+South reaches the game (e.g. moonjump cheats).
     static xc2::party::ChordState leader_chord;
     {
-        xc2::party::sync_enabled();
+        if (!focused) xc2::party::sync_enabled();
         const uint64_t all_face = btn(kBtnA) | btn(kBtnB) | btn(kBtnX) | btn(kBtnY);
         const bool lb_held = (pb & btn(kBtnL)) != 0;
         const bool rb_held = (pb & btn(kBtnR)) != 0;

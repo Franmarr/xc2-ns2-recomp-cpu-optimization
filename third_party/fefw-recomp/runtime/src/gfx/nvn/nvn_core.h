@@ -221,9 +221,9 @@ struct SamplerPool : Obj {
 template <class Pool>
 inline void pool_note_change(Pool& p, int id) {
     ++p.version;
-    p.version_atomic.store(p.version, std::memory_order_release);
     p.changes.push_back(static_cast<uint32_t>(id));
     if (p.changes.size() > 8192) p.changes.erase(p.changes.begin(), p.changes.begin() + 4096);
+    p.version_atomic.store(p.version, std::memory_order_release);
 }
 
 // Every initialized texture is in a registry keyed by its storage range, so a flush of pool memory can mark the textures

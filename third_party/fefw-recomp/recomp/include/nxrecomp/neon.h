@@ -12,8 +12,12 @@
 #include <immintrin.h>
 #define NX_X86_SIMD 1
 #endif
+#ifndef NX_HOT
 #define NX_HOT static inline __attribute__((always_inline))
-#define NX_SLOW static __attribute__((noinline, cold))
+#endif
+#ifndef NX_SLOW
+#define NX_SLOW static __attribute__((noinline, cold, unused))
+#endif
 
 static inline uint64_t vget(const V128 *v, int sz, int i) {
     switch (sz) {

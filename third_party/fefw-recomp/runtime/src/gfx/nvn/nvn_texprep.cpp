@@ -66,6 +66,7 @@ struct State {
     Stats st;
     uint64_t last_log_ns = 0;
     std::atomic<bool> caps_ready{false};
+    std::atomic<bool> has_unoffered{false};  // fast-skip flag for ready_textures() on idle submits
 };
 
 std::atomic<uint64_t> s_transcoded{0};   // ASTC -> BC7 transcodes made by jobs (no cache entry)
@@ -300,6 +301,7 @@ void worker_main() {
             stage = gfx::Buffer{};
             e2.st = Entry::Done;
             e2.offered = false;                  // a new result: ready_textures() may offer it again
+            s.has_unoffered.store(true, std::memory_order_release);
             // the image holds a quick stand-in of this content: the next use uploads this result (cpu_dirty without a new generation)
             if (t->prep_prov.load(std::memory_order_acquire) == (gen | 0x80000000u)) t->cpu_dirty.store(true);
         } else {
@@ -659,15 +661,22 @@ void reopen_staging() {
 
 void ready_textures(std::vector<Ref<Texture>>& out, size_t max) {
     if (!g_state || !enabled()) return;
-    std::lock_guard<std::mutex> lk(S().mu);
-    for (auto& kv : S().map) {
-        if (out.size() >= max) break;
+    State& s = S();
+    if (!s.has_unoffered.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(s.mu);
+    bool hit_max = false;
+    for (auto& kv : s.map) {
+        if (out.size() >= max) {
+            hit_max = true;
+            break;
+        }
         Entry& e = kv.second;
         if (e.st == Entry::Done && e.res && e.keep && !e.offered) {
             e.offered = true;
             out.push_back(e.keep);
         }
     }
+    if (!hit_max) s.has_unoffered.store(false, std::memory_order_release);
 }
 
 Stats stats() {

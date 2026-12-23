@@ -2178,8 +2178,10 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     if (!read_player_pos(mb, cam_tgt, player)) return;
 
     // 3. Check if player has an active Custom Pin (from F4 picker) on this map; otherwise read active quests (cat 0/1).
-    std::vector<NavMarker> markers;
-    markers.reserve(16);
+    static std::vector<NavMarker> s_markers;
+    s_markers.clear();
+    if (s_markers.capacity() < 16) s_markers.reserve(16);
+    auto& markers = s_markers;
     OffMapTarget offmap;
     bool using_custom_pin = false;
     bool is_custom_chest = false;
@@ -2233,13 +2235,19 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         return a.dist < b.dist;
     });
 
-    // 4. Collect skip-travel landmarks on current map for nearest-landmark hint.
-    std::vector<LandmarkInfo> landmarks;
+    // 4. Collect skip-travel landmarks on current map for nearest-landmark hint (cached per map, refreshed every 2 s).
+    static std::vector<LandmarkInfo> s_landmarks;
+    static uint32_t s_lm_map_id = 0;
+    static int64_t s_lm_refresh_ms = 0;
     const bool need_lm = g_debug.load(std::memory_order_relaxed) || (!markers.empty() && markers[0].dist > 100.f);
-    if (need_lm) {
-        landmarks.reserve(32);
-        collect_landmarks(mb, landmarks);
+    if (need_lm && (s_lm_map_id != map_id || s_landmarks.empty() || cur_ms - s_lm_refresh_ms >= 2000)) {
+        s_landmarks.clear();
+        if (s_landmarks.capacity() < 32) s_landmarks.reserve(32);
+        collect_landmarks(mb, s_landmarks);
+        s_lm_map_id = map_id;
+        s_lm_refresh_ms = cur_ms;
     }
+    const auto& landmarks = s_landmarks;
 
     // Find best skip-travel landmark for primary marker (if far away).
     char lm_hint[160] = {};
@@ -2258,10 +2266,18 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         }
         if (best_lm) {
             const int ldy = static_cast<int>(std::lround(markers[0].pos.y - best_lm->pos.y));
-            char lm_name[96] = {};
-            if (read_landmark_localized_name(mb, *best_lm, lm_name, sizeof lm_name)) {
+            static uint32_t s_lm_name_map = 0;
+            static uint32_t s_lm_name_id = 0;
+            static char s_lm_name[96] = {};
+            if (s_lm_name_map != map_id || s_lm_name_id != best_lm->bdat_id) {
+                s_lm_name[0] = '\0';
+                read_landmark_localized_name(mb, *best_lm, s_lm_name, sizeof s_lm_name);
+                s_lm_name_map = map_id;
+                s_lm_name_id = best_lm->bdat_id;
+            }
+            if (s_lm_name[0]) {
                 std::snprintf(lm_hint, sizeof lm_hint, ">> %s · %dm (ΔY %+dm)",
-                              lm_name, static_cast<int>(std::lround(best_d)), ldy);
+                              s_lm_name, static_cast<int>(std::lround(best_d)), ldy);
             } else {
                 std::snprintf(lm_hint, sizeof lm_hint, ">> %dm (ΔY %+dm)",
                               static_cast<int>(std::lround(best_d)), ldy);
@@ -2270,14 +2286,28 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     }
 
     // 4b. Tier-3 async NavMesh 3D conveyor-belt ribbon (mode == 2, non-blocking, hidden during combat/cutscenes).
-    PathResult nav_path;
-    char map_res[32] = {};
-    if (mode >= 2 && s_vis_alpha > 0.01f && !markers.empty() && read_map_resource_name(mb, map_id, map_res, sizeof map_res)) {
-        mesh_update_and_get(map_res,
+    // Cache map resource name per map_id and reuse PathResult across unchanged worker generations (zero per-frame alloc/copy).
+    static PathResult s_nav_path;
+    static uint32_t s_map_res_id = 0;
+    static std::string s_map_res;
+    if (s_map_res_id != map_id || s_map_res.empty()) {
+        char map_res_buf[32] = {};
+        if (read_map_resource_name(mb, map_id, map_res_buf, sizeof map_res_buf)) {
+            s_map_res = map_res_buf;
+            s_map_res_id = map_id;
+        } else {
+            s_map_res.clear();
+            s_map_res_id = 0;
+        }
+    }
+    const char* map_res = s_map_res.c_str();
+    PathResult& nav_path = s_nav_path;
+    if (mode >= 2 && s_vis_alpha > 0.01f && !markers.empty() && !s_map_res.empty()) {
+        mesh_update_and_get(s_map_res,
                             {player.x, player.y, player.z},
                             {markers[0].pos.x, markers[0].pos.y, markers[0].pos.z},
                             nav_path);
-        if (nav_path.reachable && nav_path.map_res == map_res && nav_path.points.size() >= 2) {
+        if (nav_path.reachable && nav_path.map_res == s_map_res && nav_path.points.size() >= 2) {
             const uint32_t col = resolve_ribbon_color(markers[0].kind, is_custom_chest);
             submit_ground_ribbon(c, vp, nav_path.points, player, col, s_vis_alpha);
         }

@@ -159,9 +159,17 @@ bool env_flag_enabled(const char* name) {
 }
 
 bool refresh_enabled() {
+    static std::atomic<uint64_t> s_last_cgen{0};
+    const uint64_t cgen = nxrt::config_generation();
+    if (cgen == s_last_cgen.load(std::memory_order_acquire)) {
+        return g_enabled.load(std::memory_order_relaxed);
+    }
     const bool on = g_env_forced.load(std::memory_order_relaxed) ||
                     nxrt::config_get_bool("xc2", "dual_aegis", false);
     g_enabled.store(on, std::memory_order_relaxed);
+    if (nxrt::config_generation() == cgen) {
+        s_last_cgen.store(cgen, std::memory_order_release);
+    }
     return on;
 }
 

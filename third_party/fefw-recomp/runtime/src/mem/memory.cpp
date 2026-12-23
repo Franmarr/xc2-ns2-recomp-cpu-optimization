@@ -60,6 +60,74 @@ struct Fixed {
 std::mutex g_fixed_mu;
 std::map<uint64_t, Fixed> g_fixed;
 
+// Fast read-mostly cache of verified committed+accessible spans inside g_fixed reservations (images, stacks, kernel).
+// Avoids thousands of VirtualQuery syscalls/s from hooks and HLE checks. Never caches VAMM/alias/external allocations,
+// and invalidated on every commit/decommit/protect/release_fixed/shutdown.
+struct MappedSpan {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+constexpr uint32_t kFixedSpanCap = 64;
+SRWLOCK g_fixed_cache_lk = SRWLOCK_INIT;
+MappedSpan g_fixed_spans[kFixedSpanCap]{};
+uint32_t g_fixed_spans_n = 0;
+uint32_t g_fixed_spans_next = 0;
+std::atomic<uint64_t> g_fixed_cache_gen{0};
+
+void invalidate_fixed_cache() {
+    AcquireSRWLockExclusive(&g_fixed_cache_lk);
+    g_fixed_cache_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_fixed_spans_n = 0;
+    g_fixed_spans_next = 0;
+    ReleaseSRWLockExclusive(&g_fixed_cache_lk);
+}
+
+bool in_fixed_reservation(uint64_t lo, uint64_t hi) {
+    std::lock_guard<std::mutex> lk(g_fixed_mu);
+    auto it = g_fixed.upper_bound(lo);
+    if (it == g_fixed.begin()) return false;
+    --it;
+    return lo >= it->first && hi <= it->first + it->second.size;
+}
+
+bool fixed_cache_contains(uint64_t start, uint64_t end) {
+    AcquireSRWLockShared(&g_fixed_cache_lk);
+    bool hit = false;
+    for (uint32_t i = 0; i < g_fixed_spans_n; ++i) {
+        if (start >= g_fixed_spans[i].lo && end <= g_fixed_spans[i].hi) {
+            hit = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_fixed_cache_lk);
+    return hit;
+}
+
+void fixed_cache_insert(uint64_t lo, uint64_t hi, uint64_t gen) {
+    if (lo >= hi || !in_fixed_reservation(lo, hi)) return;
+    AcquireSRWLockExclusive(&g_fixed_cache_lk);
+    if (g_fixed_cache_gen.load(std::memory_order_acquire) == gen) {
+        for (uint32_t i = 0; i < g_fixed_spans_n; ++i) {
+            if (lo >= g_fixed_spans[i].lo && hi <= g_fixed_spans[i].hi) {
+                ReleaseSRWLockExclusive(&g_fixed_cache_lk);
+                return;
+            }
+            if (g_fixed_spans[i].lo == lo && g_fixed_spans[i].hi < hi) {
+                g_fixed_spans[i].hi = hi;
+                ReleaseSRWLockExclusive(&g_fixed_cache_lk);
+                return;
+            }
+        }
+        if (g_fixed_spans_n < kFixedSpanCap) {
+            g_fixed_spans[g_fixed_spans_n++] = MappedSpan{lo, hi};
+        } else {
+            g_fixed_spans[g_fixed_spans_next] = MappedSpan{lo, hi};
+            g_fixed_spans_next = (g_fixed_spans_next + 1) % kFixedSpanCap;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_fixed_cache_lk);
+}
+
 // ---- module state ----
 std::mutex g_state_mu;                    // init / shutdown
 std::atomic<bool> g_inited{false};
@@ -124,10 +192,25 @@ uint64_t g_kernel_next = kKernelBase;     // guarded by g_kernel_mu
 std::mutex g_vm_mu;
 std::map<uint64_t, VmInfo> g_vm;          // start -> block, guarded by g_vm_mu
 
-// ---- heap (guarded by g_heap_mu) ----
-std::mutex g_heap_mu;
+// ---- heap (guarded by g_heap_mu: SRWLOCK so concurrent is_mapped/heap_offset_of reads run in parallel) ----
+SRWLOCK g_heap_mu = SRWLOCK_INIT;
+struct HeapReadLock {
+    SRWLOCK* lk;
+    explicit HeapReadLock(SRWLOCK& m) : lk(&m) { AcquireSRWLockShared(lk); }
+    ~HeapReadLock() { ReleaseSRWLockShared(lk); }
+    HeapReadLock(const HeapReadLock&) = delete;
+    HeapReadLock& operator=(const HeapReadLock&) = delete;
+};
+struct HeapWriteLock {
+    SRWLOCK* lk;
+    explicit HeapWriteLock(SRWLOCK& m) : lk(&m) { AcquireSRWLockExclusive(lk); }
+    ~HeapWriteLock() { ReleaseSRWLockExclusive(lk); }
+    HeapWriteLock(const HeapWriteLock&) = delete;
+    HeapWriteLock& operator=(const HeapWriteLock&) = delete;
+};
 HANDLE g_section = nullptr;
 uint64_t g_heap_size = 0;                 // 0 = no heap; otherwise the section size = size of the primary view
+std::atomic<uint64_t> g_heap_size_pub{0}; // lock-free mirror of g_heap_size for fast non-heap short-circuit in is_mapped
 std::vector<uint64_t> g_commit_bits;      // one bit per 4 KiB page of the section, set by heap_commit
 uint64_t g_committed = 0;                 // bytes of pages whose bit is set
 // Per 4 KiB page of the section, what the host reports for it: 0 never committed, 1 committed but no-access (a decommitted page or one
@@ -154,11 +237,11 @@ struct GaugeHook {
 GaugeHook gauge_heap_reserved("mem.heap_reserved", [] { return static_cast<int64_t>(heap_reserved()); });   // section size
 GaugeHook gauge_heap_committed("mem.heap_committed", [] { return static_cast<int64_t>(heap_committed()); });   // committed through heap_commit
 GaugeHook gauge_aliases("mem.aliases", [] {   // heap alias views live (g_heap_mu)
-    std::lock_guard<std::mutex> lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return static_cast<int64_t>(g_aliases.size());
 });
 GaugeHook gauge_alias_used("mem.alias_used", [] {   // alias-region ranges in use, plus addresses the kernel refused (never freed: only grows)
-    std::lock_guard<std::mutex> lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return static_cast<int64_t>(g_alias_used.size());
 });
 GaugeHook gauge_fixed("mem.fixed_regions", [] {   // fixed reservations of this module (images, stacks, kernel region)
@@ -297,6 +380,7 @@ void init_heap_tables(uint64_t size) {
     g_committed = 0;
     g_guest_hi.store(0, std::memory_order_release);
     g_real_bytes.store(0, std::memory_order_relaxed);
+    g_heap_size_pub.store(size, std::memory_order_release);
     // Default 0 = commit the whole grant at SetHeapSize (the behaviour before lazy commit existed). A positive value keeps only that
     // many MiB eager and commits the rest on first touch; it is implemented and measured but NOT the default, see HANDOVER 80.4.
     int64_t mb = nxrt::config_get_int("memory", "heap_commit_mb", 0);
@@ -394,8 +478,9 @@ bool init(const Config& cfg) {
 
 void shutdown() {
     std::lock_guard lk(g_state_mu);
+    invalidate_fixed_cache();
     {
-        std::lock_guard hl(g_heap_mu);
+        HeapWriteLock hl(g_heap_mu);
         for (auto& [view, rec] : g_aliases) {
             (void)rec;
             if (!UnmapViewOfFile(reinterpret_cast<void*>(view))) {
@@ -417,6 +502,7 @@ void shutdown() {
         if (g_section) CloseHandle(g_section);
         g_section = nullptr;
         g_heap_size = 0;
+        g_heap_size_pub.store(0, std::memory_order_release);
         g_commit_bits.clear();
         g_heap_cls.clear();
         g_committed = 0;
@@ -433,6 +519,7 @@ void shutdown() {
         }
         g_fixed.clear();
     }
+    invalidate_fixed_cache();
     {
         std::lock_guard vl(g_vm_mu);
         g_vm.clear();
@@ -504,19 +591,23 @@ bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
 }
 
 bool release_fixed(uint64_t addr) {
-    std::lock_guard lk(g_fixed_mu);
-    auto it = g_fixed.find(addr);
-    if (it == g_fixed.end()) {
-        NXLOG_W(kTag, "release %llx: no reservation of this module starts there", static_cast<unsigned long long>(addr));
-        return false;
+    invalidate_fixed_cache();
+    {
+        std::lock_guard lk(g_fixed_mu);
+        auto it = g_fixed.find(addr);
+        if (it == g_fixed.end()) {
+            NXLOG_W(kTag, "release %llx: no reservation of this module starts there", static_cast<unsigned long long>(addr));
+            return false;
+        }
+        if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
+            DWORD e = GetLastError();
+            NXLOG_E(kTag, "release %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(addr),
+                    static_cast<unsigned long>(e));
+            return false;
+        }
+        g_fixed.erase(it);
     }
-    if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "release %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(addr),
-                static_cast<unsigned long>(e));
-        return false;
-    }
-    g_fixed.erase(it);
+    invalidate_fixed_cache();
     return true;
 }
 
@@ -524,6 +615,7 @@ bool commit(uint64_t addr, uint64_t size, Prot p) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+    invalidate_fixed_cache();
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // the write tracker keeps out of the range while it changes
     if (!VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_COMMIT, protect_of(p))) {
         DWORD e = GetLastError();
@@ -531,6 +623,7 @@ bool commit(uint64_t addr, uint64_t size, Prot p) {
                 static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         return false;
     }
+    invalidate_fixed_cache();
     return true;
 }
 
@@ -538,6 +631,7 @@ bool decommit(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+    invalidate_fixed_cache();
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
     if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
         DWORD e = GetLastError();
@@ -545,6 +639,7 @@ bool decommit(uint64_t addr, uint64_t size) {
                 static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         return false;
     }
+    invalidate_fixed_cache();
     return true;
 }
 
@@ -555,7 +650,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
     const DWORD np = protect_of(p);
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // pages the write tracker armed get this protection, not its own
     {   // heap: the page table says whether every page is committed, so one VirtualProtect does it (no VirtualQuery over the view)
-        std::lock_guard hk(g_heap_mu);
+        HeapWriteLock hk(g_heap_mu);
         if (in_heap_view(start, end)) {
             const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
             bool all = true;
@@ -569,6 +664,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
             }
         }
     }
+    invalidate_fixed_cache();
     // Pass 1: every page must be committed, so a failure never leaves the range half changed.
     for (uint64_t cur = start; cur < end;) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -593,10 +689,12 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
         if (!VirtualProtect(reinterpret_cast<void*>(cur), static_cast<SIZE_T>(chunk_end - cur), np, &old)) {
             NXLOG_E(kTag, "protect %llx (+%llx): VirtualProtect failed, error %lu", static_cast<unsigned long long>(cur),
                     static_cast<unsigned long long>(chunk_end - cur), static_cast<unsigned long>(GetLastError()));
+            invalidate_fixed_cache();
             return false;
         }
         cur = chunk_end;
     }
+    invalidate_fixed_cache();
     return true;
 }
 
@@ -628,24 +726,49 @@ uint64_t alloc_kernel(uint64_t size, uint64_t align) {
 bool is_mapped(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
-    {
-        std::lock_guard hk(g_heap_mu);
-        if (in_heap_view(start, end)) {
-            // The caller is about to use these bytes: a granted page that is not committed yet is committed here rather than left to
-            // fault, so the answer is the truth and the write tracker / HLE paths get real pages (lazy commit, HANDOVER 80).
-            if (!heap_touch_locked(start, end)) return false;
-            const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
-            for (uint64_t q = p0; q < p1; ++q)
-                if (g_heap_cls[q] < 2) return false;
-            return true;
+    if (start == end) return true;
+    const bool fq = fast_query();
+    const uint64_t hsz = g_heap_size_pub.load(std::memory_order_acquire);
+    if (fq && hsz && start >= kHeapBase && end <= kHeapBase + hsz) {
+        bool need_touch = false;
+        {
+            HeapReadLock hk(g_heap_mu);
+            if (in_heap_view(start, end)) {
+                const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
+                for (uint64_t q = p0; q < p1; ++q) {
+                    if (g_heap_cls[q] < 2) return false;
+                    if (!real_test(q)) {
+                        need_touch = true;
+                        break;
+                    }
+                }
+                if (!need_touch) return true;
+            }
+        }
+        if (need_touch) {
+            HeapWriteLock hk(g_heap_mu);
+            if (in_heap_view(start, end)) {
+                // The caller is about to use these bytes: a granted page that is not committed yet is committed here rather than left to
+                // fault, so the answer is the truth and the write tracker / HLE paths get real pages (lazy commit, HANDOVER 80).
+                if (!heap_touch_locked(start, end)) return false;
+                const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
+                for (uint64_t q = p0; q < p1; ++q)
+                    if (g_heap_cls[q] < 2) return false;
+                return true;
+            }
         }
     }
+    if (fq && fixed_cache_contains(start, end)) return true;
+    const uint64_t gen = g_fixed_cache_gen.load(std::memory_order_acquire);
     for (uint64_t cur = start; cur < end;) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) return false;
         if (mbi.State != MEM_COMMIT) return false;
         if ((mbi.Protect & 0xFF) == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
-        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        const uint64_t reg_lo = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        const uint64_t reg_hi = reg_lo + static_cast<uint64_t>(mbi.RegionSize);
+        if (fq) fixed_cache_insert(reg_lo, reg_hi, gen);
+        cur = std::min<uint64_t>(end, reg_hi);
     }
     return true;
 }
@@ -655,7 +778,7 @@ bool is_mapped(uint64_t addr, uint64_t size) {
 
 bool heap_create(uint64_t reserve_bytes) {
     if (!initialised() && !init()) return false;
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     if (g_heap_size) return true;  // a heap already exists: nothing to do
 
     const uint64_t want = reserve_bytes ? reserve_bytes : g_default_heap.load();
@@ -734,22 +857,22 @@ bool heap_create(uint64_t reserve_bytes) {
 }
 
 bool heap_exists() {
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return g_heap_size != 0;
 }
 
 bool heap_has_section() {
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return g_section != nullptr;
 }
 
 uint64_t heap_reserved() {
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return g_heap_size;
 }
 
 bool heap_commit(uint64_t offset, uint64_t size) {
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     if (!g_heap_size) {
         NXLOG_W(kTag, "heap_commit: no heap");
         return false;
@@ -809,7 +932,7 @@ bool heap_commit(uint64_t offset, uint64_t size) {
 }
 
 bool heap_decommit(uint64_t offset, uint64_t size) {
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     if (!g_heap_size) return false;
     if (size == 0) return true;
     if (offset > g_heap_size || size > g_heap_size - offset) {
@@ -854,7 +977,21 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
 int heap_rw_pages(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return 0;
-    std::lock_guard lk(g_heap_mu);
+    bool need_touch = false;
+    {
+        HeapReadLock lk(g_heap_mu);
+        if (!in_heap_view(start, end)) return -1;
+        const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
+        for (uint64_t q = p0; q < p1; ++q) {
+            if (g_heap_cls[q] != 3) return 0;
+            if (!real_test(q)) {
+                need_touch = true;
+                break;
+            }
+        }
+        if (!need_touch) return 1;
+    }
+    HeapWriteLock lk(g_heap_mu);
     if (!in_heap_view(start, end)) return -1;
     // VirtualProtect (the guard pages the write tracker arms) needs committed pages: commit the granted ones here.
     if (!heap_touch_locked(start, end)) return 0;
@@ -876,7 +1013,7 @@ uint64_t heap_granted() {     // the guest's SetHeapSize value
 
 uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     release_alias_guard();
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     if (!g_heap_size || !g_section) {
         NXLOG_W(kTag, "heap_alias: %s", g_heap_size ? "the heap is private memory (no section): no alias views" : "no heap");
         return 0;
@@ -941,7 +1078,7 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
 }
 
 void* heap_private_view(uint64_t offset, uint64_t size) {
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     if (!g_section || size == 0 || offset % kAllocGranularity || offset > g_heap_size || size > g_heap_size - offset) return nullptr;
     // The GPU imports through this view, so the pages must exist: commit the granted ones first (lazy commit, HANDOVER 80).
     if (!heap_touch_locked(kHeapBase + offset, kHeapBase + offset + size)) return nullptr;
@@ -951,7 +1088,7 @@ void* heap_private_view(uint64_t offset, uint64_t size) {
 bool heap_private_view_unmap(void* view) { return view && UnmapViewOfFile(view) != 0; }
 
 bool heap_alias_unmap(uint64_t view_addr) {
-    std::lock_guard lk(g_heap_mu);
+    HeapWriteLock lk(g_heap_mu);
     auto it = g_aliases.find(view_addr);
     if (it == g_aliases.end()) {
         NXLOG_W(kTag, "heap_alias_unmap: %llx is not an alias view", static_cast<unsigned long long>(view_addr));
@@ -968,18 +1105,18 @@ bool heap_alias_unmap(uint64_t view_addr) {
 }
 
 void heap_alias_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) {
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     for (const auto& a : g_aliases) out.emplace_back(a.second.offset, a.second.size);
 }
 
 size_t heap_alias_count() {
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     return g_aliases.size();
 }
 
 bool heap_offset_of(uint64_t addr, uint64_t* offset) {
     if (!offset) return false;
-    std::lock_guard lk(g_heap_mu);
+    HeapReadLock lk(g_heap_mu);
     if (g_heap_size && addr >= kHeapBase && addr - kHeapBase < g_heap_size) {
         *offset = addr - kHeapBase;
         return true;

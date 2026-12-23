@@ -7,6 +7,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -61,8 +63,36 @@ std::atomic<bool> g_hitch_on{false};
 std::atomic<uint64_t> g_hitch_ticks{0};           // a frame longer than this is a hitch
 std::atomic<uint64_t> g_t0_ticks{0};
 
-// phase timers (HitchPhase): QPC ticks summed over all threads
-std::atomic<uint64_t> g_phase[kHpCount];
+// phase timers (HitchPhase): per-thread QPC tick accumulators summed on read to avoid cross-core LOCK XADD contention
+struct PhaseBlock {
+    std::atomic<uint64_t> ticks[kHpCount]{};
+};
+std::mutex g_phase_mu;
+std::vector<PhaseBlock*> g_phase_blocks;
+thread_local PhaseBlock* t_phase_block = nullptr;
+
+PhaseBlock* make_phase_block() {
+    auto* b = new PhaseBlock();
+    std::lock_guard<std::mutex> lk(g_phase_mu);
+    g_phase_blocks.push_back(b);
+    t_phase_block = b;
+    return b;
+}
+
+uint64_t phase_sum(int phase) {
+    std::lock_guard<std::mutex> lk(g_phase_mu);
+    uint64_t sum = 0;
+    for (const PhaseBlock* b : g_phase_blocks) sum += b->ticks[phase].load(std::memory_order_relaxed);
+    return sum;
+}
+
+void phase_snapshot_all(uint64_t (&out)[kHpCount]) {
+    for (int i = 0; i < kHpCount; i++) out[i] = 0;
+    std::lock_guard<std::mutex> lk(g_phase_mu);
+    for (const PhaseBlock* b : g_phase_blocks)
+        for (int i = 0; i < kHpCount; i++) out[i] += b->ticks[i].load(std::memory_order_relaxed);
+}
+
 uint64_t g_sum_phase[kHpCount] = {};                 // phase totals at the previous 10 s summary: the per-frame split
 uint64_t g_prev_phase[kHpCount];                  // at the previous frame; the presenting thread only
 std::atomic<uint64_t> g_game_present_last{0};     // QPC of the game's latest present call
@@ -88,7 +118,7 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
     uint64_t cur[kMaxSources];
     for (size_t i = 0; i < ns; i++) cur[i] = g_src[i].counter ? g_src[i].counter() : (uint64_t)g_src[i].level();
     uint64_t curp[kHpCount];
-    for (int i = 0; i < kHpCount; i++) curp[i] = g_phase[i].load(std::memory_order_relaxed);
+    phase_snapshot_all(curp);
     const uint64_t gap = g_game_gap_max.exchange(0, std::memory_order_relaxed);
     const uint64_t thr = g_hitch_ticks.load(std::memory_order_relaxed);
     if (thr && prev_t && t > prev_t && t - prev_t > thr) {
@@ -261,9 +291,11 @@ void monitor_run(double summary_s) {
                 // Where the average frame of the window went. The slow-frame lines above describe the tail; this is what an
                 // ordinary frame costs, which is what a steady 30 fps is made of.
                 if (window_frames) {
+                    uint64_t now_phases[kHpCount];
+                    phase_snapshot_all(now_phases);
                     const double per = 1000.0 / static_cast<double>(window_frames) / static_cast<double>(qpc_freq());
                     auto d = [&](int p) {
-                        const uint64_t now_p = g_phase[p].load(std::memory_order_relaxed);
+                        const uint64_t now_p = now_phases[p];
                         const uint64_t was = g_sum_phase[p];
                         g_sum_phase[p] = now_p;
                         return now_p > was ? static_cast<double>(now_p - was) * per : 0.0;
@@ -416,16 +448,19 @@ size_t frame_times_recent(float* ms, size_t n) {
 
 double hitch_phase_total_ms(int phase) {
     if (phase < 0 || phase >= kHpCount) return 0;
-    return static_cast<double>(g_phase[phase].load(std::memory_order_relaxed)) * 1000.0 / qpc_freq();
+    return static_cast<double>(phase_sum(phase)) * 1000.0 / qpc_freq();
 }
 
 uint64_t hitch_ticks() { return qpc(); }
 void hitch_phase_add(int phase, uint64_t ticks) {
-    if (phase >= 0 && phase < kHpCount) g_phase[phase].fetch_add(ticks, std::memory_order_relaxed);
+    if (phase < 0 || phase >= kHpCount) return;
+    PhaseBlock* b = t_phase_block;
+    if (!b) b = make_phase_block();
+    b->ticks[phase].store(b->ticks[phase].load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed);
 }
 void hitch_set_render_thread() { t_render_thread = true; }
 bool hitch_on_render_thread() { return t_render_thread; }
-bool hitch_on_game_present_thread() { return t_game_present_thread; }
+bool hitch_on_game_present_thread() { return t_game_present_thread && g_hitch_on.load(std::memory_order_relaxed); }
 void hitch_note_game_present() {
     t_game_present_thread = true;
     const uint64_t t = qpc();
@@ -466,7 +501,7 @@ void hitch_start() {
     {
         const size_t ns = g_nsrc.load(std::memory_order_acquire);
         for (size_t i = 0; i < ns; i++) g_prev_val[i] = g_src[i].counter ? g_src[i].counter() : (uint64_t)g_src[i].level();
-        for (int i = 0; i < kHpCount; i++) g_prev_phase[i] = g_phase[i].load(std::memory_order_relaxed);
+        phase_snapshot_all(g_prev_phase);
     }
     g_hitch_on.store(true);
     s.stop = false;

@@ -960,13 +960,23 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
 }
 
 DlssLiveInfo dlss_live_info_impl() {
+    static uint64_t s_cfg_gen = 0;
+    static std::string s_cfg_upscaler;
+    static std::string s_cfg_fsr_ver;
+    static float s_cfg_sharp = 0.0f;
     DlssLiveInfo info;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
-        info.upscaler = g_live_has_upscaler ? g_live_upscaler_str : config_get_str("dlss", "upscaler", "taau");
-        info.fsr_version = !g_live_fsr_version.empty() ? g_live_fsr_version : config_get_str("upscale", "fsr_version", "3.1");
-        info.sharpness = g_live_has_sharp ? g_live_sharpness
-                                          : static_cast<float>(std::clamp(config_get_double("dlss", "sharpness", 0.0), 0.0, 1.0));
+        const uint64_t cgen = config_generation();
+        if (s_cfg_gen != cgen) {
+            s_cfg_gen = cgen;
+            s_cfg_upscaler = config_get_str("dlss", "upscaler", "taau");
+            s_cfg_fsr_ver = config_get_str("upscale", "fsr_version", "3.1");
+            s_cfg_sharp = static_cast<float>(std::clamp(config_get_double("dlss", "sharpness", 0.0), 0.0, 1.0));
+        }
+        info.upscaler = g_live_has_upscaler ? g_live_upscaler_str : s_cfg_upscaler;
+        info.fsr_version = !g_live_fsr_version.empty() ? g_live_fsr_version : s_cfg_fsr_ver;
+        info.sharpness = g_live_has_sharp ? g_live_sharpness : s_cfg_sharp;
     }
     info.fsr_available = extras::temporal_ffx_available();
     const int cur = g_in_use.load(std::memory_order_relaxed);

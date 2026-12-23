@@ -126,7 +126,7 @@ void wrap_world_env_debug_update(::Ctx* c) {
             return true;
         }();
 
-        if (have_cmd || (tick_cnt++ % 15u) == 0u) {
+        if (have_cmd || (tick_cnt++ % 60u) == 0u) {
             const uint64_t mb = g_env_dbg_main_base;
             auto read_t = [](uint64_t addr, auto& out) -> bool {
                 if (!addr || !nxrt::mem::is_mapped(addr, sizeof(out))) return false;
@@ -158,13 +158,20 @@ void wrap_world_env_debug_update(::Ctx* c) {
                 snap.map_id = map_id;
                 if (map_id != 0) {
                     snap.valid = true;
-                    for (uint32_t s = 1; s <= 4; ++s) {
-                        *c = saved;
-                        c->x[0] = map_id;
-                        c->x[1] = s;
-                        nxrt::dispatch_call(c, mb + 0x29c720ull);  // getMapWeatherId(map_id, s)
-                        snap.slot_weather_ids[s - 1] = static_cast<uint32_t>(c->x[0]);
+                    // Cache static per-map weather slot IDs so we don't re-invoke getMapWeatherId 4x per poll.
+                    static uint32_t s_slot_map_id = 0;
+                    static uint32_t s_slot_ids[4] = {};
+                    if (map_id != s_slot_map_id) {
+                        s_slot_map_id = map_id;
+                        for (uint32_t s = 1; s <= 4; ++s) {
+                            *c = saved;
+                            c->x[0] = map_id;
+                            c->x[1] = s;
+                            nxrt::dispatch_call(c, mb + 0x29c720ull);  // getMapWeatherId(map_id, s)
+                            s_slot_ids[s - 1] = static_cast<uint32_t>(c->x[0]);
+                        }
                     }
+                    for (uint32_t s = 0; s < 4; ++s) snap.slot_weather_ids[s] = s_slot_ids[s];
                     *c = saved;
                     c->x[0] = 0;
                     nxrt::dispatch_call(c, mb + 0x2d70c0ull);  // getCurrentWeatherSlot(0)

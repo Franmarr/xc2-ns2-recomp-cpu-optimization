@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -27,7 +28,24 @@ namespace {
 // ---- module state ---------------------------------------------------------------------------------------------------
 
 uint64_t g_main_base = 0;
-std::atomic<bool> g_enabled{false};  // [xc2] party_switch (default off); F1 toggles live via sync_enabled()
+std::atomic<bool> g_enabled{false};       // [xc2] party_switch (default off); F1 toggles live via sync_enabled()
+std::atomic<bool> g_ever_enabled{false};  // once enabled in this session, keep battle HUD hooks checking live party slot
+std::atomic<uint64_t> g_enabled_cgen{0};
+std::mutex g_cfg_mu;
+
+bool refresh_enabled_from_config() {
+    const uint64_t cgen = nxrt::config_generation();
+    if (cgen == g_enabled_cgen.load(std::memory_order_acquire)) {
+        return g_enabled.load(std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    const uint64_t cur = nxrt::config_generation();
+    const bool on = nxrt::config_get_bool("xc2", "party_switch", false);
+    g_enabled.store(on, std::memory_order_relaxed);
+    if (on) g_ever_enabled.store(true, std::memory_order_relaxed);
+    g_enabled_cgen.store(cur, std::memory_order_release);
+    return on;
+}
 std::atomic<int> g_cycle_req{0};
 std::atomic<bool> g_chord_ready{false};
 std::atomic<bool> g_lb_held{false};
@@ -176,6 +194,10 @@ void wrap_tm_on_reset(::Ctx* c) {
 // Blade index, which would otherwise hide/shift the reserve Blades off the diamond.
 // Stock play always controls party slot 0, so with the feature off and no live switch in effect the binder runs as is.
 void wrap_blade_binder_common(::Ctx* c, nxrt::GuestFn orig, uint64_t flag_offset) {
+    if (!g_enabled.load(std::memory_order_relaxed) && !g_ever_enabled.load(std::memory_order_relaxed)) {
+        if (orig) orig(c);
+        return;
+    }
     uint64_t obj = 0;
     bool patched_slot = false;
     bool patched_flag = false;
@@ -215,6 +237,10 @@ void wrap_blade_name_binder(::Ctx* c) {
 // Remaps UI window 0x3e Special prompt messages (0x101 show, 0x102 hide, 0x103 update) so the currently
 // controlled Driver always owns Widget 0 (Bottom/A) and AI allies own Widgets 1 (Left/ZL) and 2 (Right/ZR).
 void wrap_special_hud_on_msg(::Ctx* c) {
+    if (!g_enabled.load(std::memory_order_relaxed) && !g_ever_enabled.load(std::memory_order_relaxed)) {
+        if (g_orig_special_hud_on_msg) g_orig_special_hud_on_msg(c);
+        return;
+    }
     uint64_t msg_addr = 0;
     uint16_t orig_slot = 0;
     bool patched = false;
@@ -989,37 +1015,37 @@ void restore_stock_state(::Ctx* c) {
 }
 
 void wrap_game_applet_update(::Ctx* c) {
-    // F1 writes [xc2] party_switch through config_write; pick it up each tick so the switch is live.
-    g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
-    const bool feature_on = g_enabled.load(std::memory_order_relaxed);
+    // F1 writes [xc2] party_switch through config_write; pick it up when config_generation advances.
+    const bool feature_on = refresh_enabled_from_config();
     g_restore_pending.store(next_restore_pending(g_was_enabled, feature_on, g_restore_pending.load(std::memory_order_relaxed)),
                             std::memory_order_relaxed);
     g_was_enabled = feature_on;
     // The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
     // is what lets one physical key mean "select" in a menu and "move" in the field. Gamepad styles do not ask, so they pay nothing.
     if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active())) {
-        // What this costs, measured: two guest calls per frame. Logged every 300 frames (~5 s at 60 fps) so the number is not a guess.
-        const auto t0 = std::chrono::steady_clock::now();
-        update_game_menu_state(c);
-        const auto t1 = std::chrono::steady_clock::now();
-        static uint64_t calls = 0, total_ns = 0, max_ns = 0;
-        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        ++calls;
-        total_ns += ns;
-        if (ns > max_ns) max_ns = ns;
-        if (calls >= 300) {
-            // Three windows (~15 s) is enough to know the cost; after that the line would only be noise in every log.
-            static int windows = 0;
-            if (windows < 3) {
+        // What this costs, measured: two guest calls per frame. Logged for three 300-frame windows (~15 s), then skip timing syscalls.
+        static int windows = 0;
+        if (windows < 3) {
+            const auto t0 = std::chrono::steady_clock::now();
+            update_game_menu_state(c);
+            const auto t1 = std::chrono::steady_clock::now();
+            static uint64_t calls = 0, total_ns = 0, max_ns = 0;
+            const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            ++calls;
+            total_ns += ns;
+            if (ns > max_ns) max_ns = ns;
+            if (calls >= 300) {
                 const double mean_us = static_cast<double>(total_ns) / static_cast<double>(calls) / 1000.0;
                 NXLOG_I("party", "menu state check: %llu frames, mean %.1f us, max %.1f us (%.2f%% of a 16.7 ms frame)",
                         static_cast<unsigned long long>(calls), mean_us, static_cast<double>(max_ns) / 1000.0,
                         mean_us / 16700.0 * 100.0);
                 ++windows;
+                calls = 0;
+                total_ns = 0;
+                max_ns = 0;
             }
-            calls = 0;
-            total_ns = 0;
-            max_ns = 0;
+        } else {
+            update_game_menu_state(c);
         }
     }
     const bool ready = feature_on && is_cycle_state_ready(false);
@@ -1063,7 +1089,7 @@ bool enabled() {
 bool main_menu_open() { return g_game_menu_open; }
 
 void sync_enabled() {
-    g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
+    (void)refresh_enabled_from_config();
 }
 
 void request_cycle(CycleMode mode) {

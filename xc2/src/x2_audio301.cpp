@@ -37,6 +37,7 @@ struct Stream {
     int ch = 2, fmt = kFmtPcm16, cap = 0, state = 0;   // state: 0 not open, 1 open (stopped), 2 started
     uint64_t event = 0;
     uint32_t last_queued = 0;
+    uint32_t idle_ticks = 0;
     std::vector<int16_t> pcm;
 };
 std::mutex g_mu;
@@ -201,37 +202,49 @@ void write_stream(Ctx* c) {   // (g, void* data, int frames)
     }
     if (wrote > 0) {
         std::lock_guard lk(g_mu);
-        if (Stream* cur = g_streams.count(c->x[0]) ? g_streams[c->x[0]] : nullptr) {
+        auto it = g_streams.find(c->x[0]);
+        if (it != g_streams.end()) {
+            Stream* cur = it->second;
             if (queued > cur->last_queued) cur->last_queued = queued;
+            cur->idle_ticks = 0;
         }
     }
     c->x[0] = wrote;
 }
 
 // Signals every stream's event whenever the sink has played some of what it holds. 5 ms is well under the 40 ms a 1920-frame
-// buffer lasts at 48 kHz, so a waiting game wakes before its audio runs dry.
+// buffer lasts at 48 kHz, so a waiting game wakes before its audio runs dry. When the queue is empty (silence/paused), edge-trigger
+// immediately once and then back off to ~50 ms / 15 ms sleep instead of firing 200 futex wakes/sec.
 void watch_loop() {
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         uint32_t queued = 0;
         if (auto sink = nxrt::audio::sink()) queued = sink->queued_frames();
-        std::vector<uint64_t> wake;
+        uint64_t wake[16];
+        size_t nw = 0;
+        bool any_active = false;
         {
             std::lock_guard lk(g_mu);
-            if (g_streams.empty()) continue;
             for (auto& [g, s] : g_streams) {
                 if (!s->event || s->state != 2) continue;
+                any_active = true;
                 if (queued > s->last_queued) {
                     s->last_queued = queued;
+                    s->idle_ticks = 0;
                 } else if (queued < s->last_queued) {
                     s->last_queued = queued;
-                    wake.push_back(s->event);
+                    s->idle_ticks = 0;
+                    if (nw < 16) wake[nw++] = s->event;
                 } else if (queued == 0) {
-                    wake.push_back(s->event);   // nothing left: there is room for everything the game writes
+                    // Signal immediately when transitioning to empty, then at most every ~50 ms while still idle.
+                    if (s->idle_ticks == 0 || (s->idle_ticks % 4u) == 0u) {
+                        if (nw < 16) wake[nw++] = s->event;
+                    }
+                    ++s->idle_ticks;
                 }
             }
         }
-        for (uint64_t ev : wake) signal_event(ev);
+        for (size_t i = 0; i < nw; ++i) signal_event(wake[i]);
+        std::this_thread::sleep_for(std::chrono::milliseconds((any_active && queued > 0) ? 5 : 15));
     }
 }
 

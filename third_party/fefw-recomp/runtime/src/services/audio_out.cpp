@@ -262,6 +262,7 @@ private:
     bool logged_first_ = false;
     float volume_ = 1.0f;
     std::thread th_;
+    std::vector<int16_t> pcm_buf_;     // reused by pace() -> play() to avoid per-packet heap allocs
     ServiceEvent ev_;                  // readable while released_ is not empty
 };
 
@@ -427,9 +428,11 @@ HostMark Stream::play(const Entry& e) {
         if (readable) std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(e.samples)), 0, static_cast<size_t>(n));
         return {};
     }
-    std::vector<int16_t> pcm(static_cast<size_t>(e.frames) * channels_, 0);   // silence when the samples cannot be read
-    if (readable) std::memcpy(pcm.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(e.samples)), static_cast<size_t>(n));
-    return play_host(rate_, channels_, pcm.data(), e.frames);
+    const size_t want = static_cast<size_t>(e.frames) * channels_;
+    if (pcm_buf_.size() < want) pcm_buf_.resize(want);
+    if (readable) std::memcpy(pcm_buf_.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(e.samples)), static_cast<size_t>(n));
+    else std::memset(pcm_buf_.data(), 0, static_cast<size_t>(n));
+    return play_host(rate_, channels_, pcm_buf_.data(), e.frames);
 }
 
 // The stream thread. Each pass submits every buffer appended since the last pass, then releases the buffers at the front that have
@@ -532,8 +535,20 @@ void Stream::pace() {
         }
         if (!started_ || epoch_ != epoch) continue;
 
-        // Poll at 1 ms (the timer runs at 1 ms while a stream plays); an append or a stop wakes the thread at once.
-        cv_.wait_for(lk, std::chrono::milliseconds(1), [this, epoch] {
+        // Wait proportionally to remaining audio in the front buffer (clamped to 1..4 ms); an append or stop wakes immediately.
+        int64_t wait_ms = 1;
+        if (!queue_.empty() && queue_.front().submitted && rate_ > 0) {
+            const Entry& head = queue_.front();
+            uint64_t rem_frames = 0;
+            if (head.mark.device && head.mark.gen == dev_gen && head.mark.end > dev_pos + margin) {
+                rem_frames = head.mark.end - (dev_pos + margin);
+            } else if (static_cast<double>(head.stream_end) > clock_pos) {
+                rem_frames = static_cast<uint64_t>(static_cast<double>(head.stream_end) - clock_pos);
+            }
+            const int64_t rem_ms = static_cast<int64_t>((rem_frames * 1000ull) / rate_);
+            wait_ms = std::clamp<int64_t>(rem_ms / 2, 1, 4);
+        }
+        cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [this, epoch] {
             if (!started_ || epoch_ != epoch) return true;
             for (const Entry& e : queue_)
                 if (!e.submitted) return true;

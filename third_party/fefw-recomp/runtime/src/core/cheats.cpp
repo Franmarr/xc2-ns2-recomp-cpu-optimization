@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,8 @@ constexpr uint32_t kMaxLoopIters = 10000;
 
 struct State {
     std::mutex mu;
+    std::atomic<bool> has_programs{false};
+    std::atomic<bool> pending_load{false};
     RuntimeConfig cfg{};
     std::vector<CheatProgram> programs;
     std::string nso_bid;
@@ -553,6 +556,8 @@ void load_from_mods_dir(
     st.cfg = cfg;
     st.programs.clear();
     st.initialized = true;
+    st.has_programs.store(false, std::memory_order_release);
+    st.pending_load.store(false, std::memory_order_release);
 
     std::error_code ec;
     if (!std::filesystem::is_directory(mods_dir, ec)) return;
@@ -590,6 +595,7 @@ void load_from_mods_dir(
         }
     }
     if (!st.programs.empty()) {
+        st.has_programs.store(true, std::memory_order_release);
         NXLOG_I(kTag, "loaded %zu active runtime cheat(s) from %s", st.programs.size(), mods_dir.string().c_str());
     }
 }
@@ -623,6 +629,8 @@ static void load_from_config_locked(uint64_t main_base) {
     st.programs.clear();
     st.initialized = true;
     st.pending_config_load = false;
+    st.has_programs.store(false, std::memory_order_release);
+    st.pending_load.store(false, std::memory_order_release);
 
     std::error_code ec;
     const std::filesystem::path mods_dir(mods_str);
@@ -661,6 +669,7 @@ static void load_from_config_locked(uint64_t main_base) {
         }
     }
     if (!st.programs.empty()) {
+        st.has_programs.store(true, std::memory_order_release);
         NXLOG_I(kTag, "loaded %zu active runtime cheat(s) from %s (text_end=0x%llx)",
                 st.programs.size(), mods_str.c_str(), static_cast<unsigned long long>(text_end));
     }
@@ -673,6 +682,8 @@ void init_from_config(uint64_t main_base) {
     st.pending_config_load = true;
     st.initialized = false;
     st.programs.clear();
+    st.has_programs.store(false, std::memory_order_release);
+    st.pending_load.store(true, std::memory_order_release);
     if (!st.nso_bid.empty() && st.nso_text_end > 0) {
         load_from_config_locked(main_base);
     }
@@ -680,6 +691,7 @@ void init_from_config(uint64_t main_base) {
 
 void tick_with_buttons(uint64_t held_buttons) {
     State& st = state();
+    if (!st.has_programs.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(st.mu);
     for (const auto& prog : st.programs) {
         exec_program(prog, st.cfg, held_buttons);
@@ -687,13 +699,16 @@ void tick_with_buttons(uint64_t held_buttons) {
 }
 
 void tick() {
-    {
-        State& st = state();
+    State& st = state();
+    if (!st.has_programs.load(std::memory_order_acquire) && !st.pending_load.load(std::memory_order_acquire)) return;
+    if (st.pending_load.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(st.mu);
         if (st.pending_config_load && !st.initialized) {
             load_from_config_locked(st.pending_main_base);
         }
+        st.pending_load.store(st.pending_config_load && !st.initialized, std::memory_order_release);
     }
+    if (!st.has_programs.load(std::memory_order_acquire)) return;
     uint64_t held = 0;
     if (auto src = nxrt::hid::input_source()) {
         nxrt::hid::InputSnapshot snap{};
@@ -716,6 +731,9 @@ void clear() {
     std::lock_guard<std::mutex> lk(st.mu);
     st.programs.clear();
     st.initialized = false;
+    st.pending_config_load = false;
+    st.has_programs.store(false, std::memory_order_release);
+    st.pending_load.store(false, std::memory_order_release);
 }
 
 }  // namespace nxrt::cheats

@@ -274,6 +274,7 @@ uint64_t g_main_base = 0;
 std::atomic<bool> g_hooks_armed{false};
 std::atomic<bool> g_env_forced{false};
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_idle_off{true};
 bool g_was_enabled = false;
 bool g_logged_first_solve = false;
 
@@ -299,9 +300,17 @@ bool env_flag_enabled(const char* name) {
 }
 
 bool refresh_enabled() {
+    static std::atomic<uint64_t> s_last_cgen{0};
+    const uint64_t cgen = nxrt::config_generation();
+    if (cgen == s_last_cgen.load(std::memory_order_acquire)) {
+        return g_enabled.load(std::memory_order_relaxed);
+    }
     const bool on = g_env_forced.load(std::memory_order_relaxed) ||
                     nxrt::config_get_bool("xc2", "xpbd_physics", false);
     g_enabled.store(on, std::memory_order_relaxed);
+    if (nxrt::config_generation() == cgen) {
+        s_last_cgen.store(cgen, std::memory_order_release);
+    }
     return on;
 }
 
@@ -645,6 +654,9 @@ void wrap_game_applet_update(::Ctx* c) {
     if (!c || !g_main_base || !g_hooks_armed.load(std::memory_order_relaxed)) return;
 
     const bool on = refresh_enabled();
+    if (!on && !g_was_enabled && g_idle_off.load(std::memory_order_relaxed)) {
+        return;
+    }
     const bool in_event = game::is_event_active();
 
     // Refresh active party actors + world transforms + wind on the main thread.
@@ -698,6 +710,8 @@ void wrap_game_applet_update(::Ctx* c) {
             NXLOG_I("xpbd", "XPBD skeleton physics disabled; native skd::Dynamics restored to 1.0");
         }
         g_was_enabled = on;
+        g_idle_off.store(!on && !g_was_enabled && g_fade_weight == 0.0f && g_party_actor_count == 0,
+                         std::memory_order_relaxed);
     }
 
     if (on && local_cnt > 0 && (g_wind_log_ticks % 600u) == 0u) {

@@ -5,14 +5,44 @@
 #ifndef NXRECOMP_FPEXACT_H
 #define NXRECOMP_FPEXACT_H
 
+#ifndef NX_HOT
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_HOT static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define NX_HOT static __forceinline
+#else
+#define NX_HOT static inline
+#endif
+#endif
+#ifndef NX_SLOW
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_SLOW static __attribute__((noinline, cold, unused))
+#elif defined(_MSC_VER)
+#define NX_SLOW static __declspec(noinline)
+#else
+#define NX_SLOW static
+#endif
+#endif
+#ifndef NX_LIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_LIKELY(x) __builtin_expect(!!(x), 1)
+#define NX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define NX_LIKELY(x) (x)
+#define NX_UNLIKELY(x) (x)
+#endif
+#endif
+
 /* x86 produces a negative quiet NaN for invalid operations, AArch64 a positive one. */
-static inline float fnan32(float r) {
+NX_HOT float fnan32(float r) {
+    if (NX_LIKELY(r == r)) return r;
     uint32_t b;
     memcpy(&b, &r, 4);
     if (b == 0xffc00000u) { b = 0x7fc00000u; memcpy(&r, &b, 4); }
     return r;
 }
-static inline double fnan64(double r) {
+NX_HOT double fnan64(double r) {
+    if (NX_LIKELY(r == r)) return r;
     uint64_t b;
     memcpy(&b, &r, 8);
     if (b == 0xfff8000000000000ull) { b = 0x7ff8000000000000ull; memcpy(&r, &b, 8); }
@@ -161,24 +191,24 @@ static inline double half_to_f64(uint16_t h) { uint64_t b = fp_from_half_bits(h,
  * +0 is greater than -0. The C library's fmax / fmin do neither. */
 static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
     int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
-    if (na | nb) {
+    if (NX_UNLIKELY(na | nb)) {
         int sa = na && !(a & 0x00400000u), sb = nb && !(b & 0x00400000u);
         if (num && !sa && !sb && na != nb) return na ? b : a;
         return (sa ? a : sb ? b : na ? a : b) | 0x00400000u;
     }
-    if (((a | b) & 0x7fffffffu) == 0) return is_min ? (a | b) : (a & b);
+    if (NX_UNLIKELY(((a | b) & 0x7fffffffu) == 0)) return is_min ? (a | b) : (a & b);
     float fa, fb;
     memcpy(&fa, &a, 4); memcpy(&fb, &b, 4);
     return (is_min ? fa < fb : fa > fb) ? a : b;
 }
 static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int num) {
     int na = (a & 0x7fffffffffffffffull) > 0x7ff0000000000000ull, nb = (b & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
-    if (na | nb) {
+    if (NX_UNLIKELY(na | nb)) {
         int sa = na && !(a & 0x0008000000000000ull), sb = nb && !(b & 0x0008000000000000ull);
         if (num && !sa && !sb && na != nb) return na ? b : a;
         return (sa ? a : sb ? b : na ? a : b) | 0x0008000000000000ull;
     }
-    if (((a | b) & 0x7fffffffffffffffull) == 0) return is_min ? (a | b) : (a & b);
+    if (NX_UNLIKELY(((a | b) & 0x7fffffffffffffffull) == 0)) return is_min ? (a | b) : (a & b);
     double fa, fb;
     memcpy(&fa, &a, 8); memcpy(&fb, &b, 8);
     return (is_min ? fa < fb : fa > fb) ? a : b;
@@ -221,8 +251,8 @@ static inline int fp_snan64b(uint64_t b) { return fp_nan64b(b) && !(b & FP_QBIT6
 static inline int fp_inf64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0x7ff0000000000000ull; }
 static inline int fp_zero64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0; }
 
-/* The NaN result for n operands (ARM order; unused operands are ignored). */
-static inline float fp_nan_result32(int n, float x0, float x1, float x2) {
+/* The NaN result for n operands (ARM order; unused operands are ignored). Out-of-line cold path keeps -O1 FP code compact. */
+NX_SLOW float fp_nan_result32(int n, float x0, float x1, float x2) {
     uint32_t op[3] = { fp_bits32(x0), fp_bits32(x1), fp_bits32(x2) };
     uint32_t res = 0x7fc00000u;
     int i, found = 0;
@@ -230,7 +260,7 @@ static inline float fp_nan_result32(int n, float x0, float x1, float x2) {
     for (i = 0; i < n && !found; i++) if (fp_nan32b(op[i])) { res = op[i]; found = 1; }
     return fp_from_bits32(res);
 }
-static inline double fp_nan_result64(int n, double x0, double x1, double x2) {
+NX_SLOW double fp_nan_result64(int n, double x0, double x1, double x2) {
     uint64_t op[3] = { fp_bits64(x0), fp_bits64(x1), fp_bits64(x2) };
     uint64_t res = 0x7ff8000000000000ull;
     int i, found = 0;
@@ -239,41 +269,45 @@ static inline double fp_nan_result64(int n, double x0, double x1, double x2) {
     return fp_from_bits64(res);
 }
 
-static inline float fp_add32(float a, float b) { float r = a + b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
-static inline float fp_sub32(float a, float b) { float r = a - b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
-static inline float fp_mul32(float a, float b) { float r = a * b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
-static inline float fp_div32(float a, float b) { float r = a / b; return r == r ? r : fp_nan_result32(2, a, b, 0); }
-static inline float fp_sqrt32(float a) { float r = sqrtf(a); return r == r ? r : fp_nan_result32(1, a, 0, 0); }
-static inline float fp_neg32(float a) { return fp_from_bits32(fp_bits32(a) ^ 0x80000000u); }
-static inline float fp_abs32(float a) { return fp_from_bits32(fp_bits32(a) & 0x7fffffffu); }
+NX_HOT float fp_add32(float a, float b) { float r = a + b; return NX_LIKELY(r == r) ? r : fp_nan_result32(2, a, b, 0); }
+NX_HOT float fp_sub32(float a, float b) { float r = a - b; return NX_LIKELY(r == r) ? r : fp_nan_result32(2, a, b, 0); }
+NX_HOT float fp_mul32(float a, float b) { float r = a * b; return NX_LIKELY(r == r) ? r : fp_nan_result32(2, a, b, 0); }
+NX_HOT float fp_div32(float a, float b) { float r = a / b; return NX_LIKELY(r == r) ? r : fp_nan_result32(2, a, b, 0); }
+NX_HOT float fp_sqrt32(float a) { float r = sqrtf(a); return NX_LIKELY(r == r) ? r : fp_nan_result32(1, a, 0, 0); }
+NX_HOT float fp_neg32(float a) { return fp_from_bits32(fp_bits32(a) ^ 0x80000000u); }
+NX_HOT float fp_abs32(float a) { return fp_from_bits32(fp_bits32(a) & 0x7fffffffu); }
 
-static inline double fp_add64(double a, double b) { double r = a + b; return r == r ? r : fp_nan_result64(2, a, b, 0); }
-static inline double fp_sub64(double a, double b) { double r = a - b; return r == r ? r : fp_nan_result64(2, a, b, 0); }
-static inline double fp_mul64(double a, double b) { double r = a * b; return r == r ? r : fp_nan_result64(2, a, b, 0); }
-static inline double fp_div64(double a, double b) { double r = a / b; return r == r ? r : fp_nan_result64(2, a, b, 0); }
-static inline double fp_sqrt64(double a) { double r = sqrt(a); return r == r ? r : fp_nan_result64(1, a, 0, 0); }
-static inline double fp_neg64(double a) { return fp_from_bits64(fp_bits64(a) ^ 0x8000000000000000ull); }
-static inline double fp_abs64(double a) { return fp_from_bits64(fp_bits64(a) & 0x7fffffffffffffffull); }
+NX_HOT double fp_add64(double a, double b) { double r = a + b; return NX_LIKELY(r == r) ? r : fp_nan_result64(2, a, b, 0); }
+NX_HOT double fp_sub64(double a, double b) { double r = a - b; return NX_LIKELY(r == r) ? r : fp_nan_result64(2, a, b, 0); }
+NX_HOT double fp_mul64(double a, double b) { double r = a * b; return NX_LIKELY(r == r) ? r : fp_nan_result64(2, a, b, 0); }
+NX_HOT double fp_div64(double a, double b) { double r = a / b; return NX_LIKELY(r == r) ? r : fp_nan_result64(2, a, b, 0); }
+NX_HOT double fp_sqrt64(double a) { double r = sqrt(a); return NX_LIKELY(r == r) ? r : fp_nan_result64(1, a, 0, 0); }
+NX_HOT double fp_neg64(double a) { return fp_from_bits64(fp_bits64(a) ^ 0x8000000000000000ull); }
+NX_HOT double fp_abs64(double a) { return fp_from_bits64(fp_bits64(a) & 0x7fffffffffffffffull); }
 
 /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
  * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
-static inline float fp_fma32(float n, float m, float a) {
-    float r = fmaf(n, m, a);
-    if (r == r) return r;
+NX_SLOW float fp_fma32_nan(float n, float m, float a) {
     uint32_t bn = fp_bits32(n), bm = fp_bits32(m), ba = fp_bits32(a);
     if (fp_nan32b(ba) && !fp_snan32b(ba) &&
         ((fp_inf32b(bn) && fp_zero32b(bm)) || (fp_zero32b(bn) && fp_inf32b(bm))))
         return fp_from_bits32(0x7fc00000u);
     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
 }
-static inline double fp_fma64(double n, double m, double a) {
-    double r = fma(n, m, a);
-    if (r == r) return r;
+NX_SLOW double fp_fma64_nan(double n, double m, double a) {
     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
     if (fp_nan64b(ba) && !fp_snan64b(ba) &&
         ((fp_inf64b(bn) && fp_zero64b(bm)) || (fp_zero64b(bn) && fp_inf64b(bm))))
         return fp_from_bits64(0x7ff8000000000000ull);
     return fp_nan_result64(3, a, n, m);
+}
+NX_HOT float fp_fma32(float n, float m, float a) {
+    float r = fmaf(n, m, a);
+    return NX_LIKELY(r == r) ? r : fp_fma32_nan(n, m, a);
+}
+NX_HOT double fp_fma64(double n, double m, double a) {
+    double r = fma(n, m, a);
+    return NX_LIKELY(r == r) ? r : fp_fma64_nan(n, m, a);
 }
 
 /* FPRecipStepFused (FRECPS) and FPRecipSqrtStepFused (FRSQRTS): the inf * 0 cases are fixed values, else a fused step. */
@@ -313,25 +347,26 @@ static inline double fp_rsqrts64(double a, double b) {
 /* FCVT between single and double (FPConvert, FPCR.DN = 0). A signalling NaN becomes quiet with its payload kept (the
  * top payload bits), sign kept. The host conversion does not quieten every such NaN (measured on Unicorn), so the NaN
  * case is done on the bit patterns. */
-static inline float fp_d2s(double x) {
+NX_SLOW float fp_d2s_nan(double x) {
     uint64_t b = fp_bits64(x);
-    if (fp_nan64b(b))
-        return fp_from_bits32(((uint32_t)(b >> 32) & 0x80000000u) | 0x7f800000u | 0x00400000u | ((uint32_t)(b >> 29) & 0x3fffffu));
-    return (float)x;
+    return fp_from_bits32(((uint32_t)(b >> 32) & 0x80000000u) | 0x7f800000u | 0x00400000u | ((uint32_t)(b >> 29) & 0x3fffffu));
 }
-static inline double fp_s2d(float x) {
+NX_SLOW double fp_s2d_nan(float x) {
     uint32_t b = fp_bits32(x);
-    if (fp_nan32b(b))
-        return fp_from_bits64(((uint64_t)(b & 0x80000000u) << 32) | 0x7ff0000000000000ull | FP_QBIT64 | ((uint64_t)(b & 0x3fffffu) << 29));
-    return (double)x;
+    return fp_from_bits64(((uint64_t)(b & 0x80000000u) << 32) | 0x7ff0000000000000ull | FP_QBIT64 | ((uint64_t)(b & 0x3fffffu) << 29));
+}
+NX_HOT float fp_d2s(double x) {
+    return NX_LIKELY(x == x) ? (float)x : fp_d2s_nan(x);
+}
+NX_HOT double fp_s2d(float x) {
+    return NX_LIKELY(x == x) ? (double)x : fp_s2d_nan(x);
 }
 
 /* FRINTx: mode 0 nearest-even (FRINTN, FRINTX, FRINTI in the default rounding mode), 1 nearest ties away (FRINTA),
  * 2 floor (FRINTM), 3 ceiling (FRINTP), 4 towards zero (FRINTZ). A quiet NaN stays; a signalling NaN is quietened
  * (payload and sign kept); the sign of a zero result is that of the operand. */
-static inline float fp_frint32(float x, int mode) {
-    uint32_t b = fp_bits32(x);
-    if (fp_nan32b(b)) return fp_from_bits32(b | FP_QBIT32);
+NX_HOT float fp_frint32(float x, int mode) {
+    if (NX_UNLIKELY(x != x)) return fp_from_bits32(fp_bits32(x) | FP_QBIT32);
     switch (mode) {
     case 1: return roundf(x);
     case 2: return floorf(x);
@@ -340,9 +375,8 @@ static inline float fp_frint32(float x, int mode) {
     default: return rintf(x);
     }
 }
-static inline double fp_frint64(double x, int mode) {
-    uint64_t b = fp_bits64(x);
-    if (fp_nan64b(b)) return fp_from_bits64(b | FP_QBIT64);
+NX_HOT double fp_frint64(double x, int mode) {
+    if (NX_UNLIKELY(x != x)) return fp_from_bits64(fp_bits64(x) | FP_QBIT64);
     switch (mode) {
     case 1: return round(x);
     case 2: return floor(x);
