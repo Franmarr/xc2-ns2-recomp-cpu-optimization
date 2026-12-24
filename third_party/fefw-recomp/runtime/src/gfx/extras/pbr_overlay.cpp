@@ -3076,7 +3076,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
 void pbr_overlay_tick_hotreload() {
     static thread_local std::chrono::steady_clock::time_point t_last_poll{};
     const auto now = std::chrono::steady_clock::now();
-    const int64_t interval_ms = pbr_lighting_wanted() ? 500 : 5000;
+    const int64_t interval_ms = pbr_lighting_enabled() ? 500 : 5000;
     if (t_last_poll.time_since_epoch().count() != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now - t_last_poll).count() < interval_ms) {
         return;
