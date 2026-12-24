@@ -109,6 +109,37 @@ static void tick_fps_follow_301() {
     g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+struct LimiterHighResTimer {
+    HANDLE h = nullptr;
+    LimiterHighResTimer() {
+        h = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    ~LimiterHighResTimer() {
+        if (h) ::CloseHandle(h);
+    }
+    void sleep_ns(int64_t ns) const {
+        if (ns <= 0) return;
+        if (h) {
+            LARGE_INTEGER due;
+            due.QuadPart = -((ns + 99) / 100);
+            if (due.QuadPart < 0 && ::SetWaitableTimer(h, &due, 0, nullptr, nullptr, FALSE)) {
+                ::WaitForSingleObject(h, INFINITE);
+                return;
+            }
+        }
+        ::Sleep(1);
+    }
+};
+
+static void sleep_limiter_highres_ns(int64_t ns) {
+    static thread_local LimiterHighResTimer timer;
+    timer.sleep_ns(ns);
+}
+
 // Retail 3.0.1 vsync-period virtual override (main+0xba1320, vtable slot +0xc8 at main+0xe62780; zero direct BL callers).
 // Separates NS1-style dual words without binary patching:
 //   - renderSyncSys limiter (lr = main+0xb8eb4c / 0xb8ebd0) receives exact target step (1/90 gameplay, 1/60 cutscene), never self-locking;
@@ -118,7 +149,9 @@ static void host_vsync_period_301(::Ctx *c) {
     const uint64_t mb = g_fps_main_base;
     int32_t iv = 1;
     const uint64_t iv_addr = mb + 0xe95460;   // retail 3.0.1 vsync interval (written to 1 at boot by 0x735300)
-    if (nxrt::mem::is_mapped(iv_addr, 4)) {
+    static std::atomic<bool> iv_mapped{false};
+    if (iv_mapped.load(std::memory_order_relaxed) ||
+        (nxrt::mem::is_mapped(iv_addr, 4) && (iv_mapped.store(true, std::memory_order_relaxed), true))) {
         std::memcpy(&iv, reinterpret_cast<const void *>(iv_addr), 4);
     }
     if (iv <= 0) iv = 2;   // matches cbz w8 -> 2*period in renderSyncSys (0xb8eba0)
@@ -142,6 +175,32 @@ static void host_vsync_period_301(::Ctx *c) {
     }
     const float step = is_limiter ? g_fps_limiter_step.load(std::memory_order_relaxed)
                                   : g_fps_game_step.load(std::memory_order_relaxed);
+    if (is_limiter) {
+        // ml::DevGraphNx::renderSyncSys (main+0xb8eaa0) busy-waits in a zero-sleep loop comparing
+        // v[8].f[0] (elapsed frame seconds from vtable+152) against step * 0.997f, pinning the
+        // guest main thread at ~90% of a CPU core. Sleep the bulk of the remaining frame interval
+        // on a high-resolution waitable timer (leaving a 0.5 ms precision tail) so the core idles.
+        const float elapsed = c->v[8].f[0];
+        const double target_s = static_cast<double>(step) * 0.997;
+        if (elapsed > 0.0f && std::isfinite(elapsed)) {
+            const double rem_s = target_s - static_cast<double>(elapsed);
+            constexpr double kSpinMarginS = 0.0005;
+            if (rem_s >= 0.0010 && rem_s < 0.1) {
+                const double wait_s = (std::min)((rem_s - kSpinMarginS) * 0.90, 0.020);
+                const int64_t wait_ns = static_cast<int64_t>(wait_s * 1e9);
+                if (wait_ns >= 250000) {
+                    static std::atomic<bool> logged_sleep{false};
+                    if (!logged_sleep.exchange(true, std::memory_order_relaxed)) {
+                        NXLOG_I("xc2", "renderSyncSys limiter sleep active (elapsed=%.2f ms, target=%.2f ms, sleep=%.2f ms)",
+                                static_cast<double>(elapsed) * 1000.0, target_s * 1000.0, wait_s * 1000.0);
+                    }
+                    sleep_limiter_highres_ns(wait_ns);
+                }
+            } else if (rem_s > 0.0 && rem_s < 0.1) {
+                ::YieldProcessor();
+            }
+        }
+    }
     c->v[0].u64[0] = 0;
     c->v[0].u64[1] = 0;
     c->v[0].f[0] = step / static_cast<float>(iv);
